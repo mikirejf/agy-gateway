@@ -60,9 +60,9 @@ session `list`/`resume`/`additionalDirectories`, `auth.logout`,
   `tool_call` updates vs. arriving `tools/call` requests.
 - **Parallel calls run sequentially**: when asked for two calls in parallel,
   the runtime issued `tools/call` for Paris, waited for the result, then
-  issued Tokyo. The gateway can therefore surface at most the calls that are
-  actually in flight; "parallel" OpenAI tool_calls usually arrive as
-  consecutive rounds.
+  issued Tokyo. The gateway therefore answers as soon as the first call is
+  emitted, with no batching window: "parallel" OpenAI tool_calls arrive as
+  consecutive rounds. Measured live: a window cost 250 ms on every tool round.
 - `usage` from `session/prompt`: `inputTokens, outputTokens, thoughtTokens,
   cachedReadTokens, cachedWriteTokens, totalTokens`. A trivial turn costs
   about 45k input tokens because of the runtime's built-in system prompt.

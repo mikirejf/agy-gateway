@@ -57,7 +57,6 @@ type Config struct {
 	MaxSessions       int
 	ToolResultTimeout time.Duration
 	RequestTimeout    time.Duration
-	ToolBatchWindow   time.Duration
 	ReplayBudget      int
 	SchemaBudget      int
 	MCPServerName     string
@@ -83,7 +82,6 @@ func Load(getenv func(string) string) (*Config, error) {
 		MaxSessions:       64,
 		ToolResultTimeout: 170 * time.Second,
 		RequestTimeout:    15 * time.Minute,
-		ToolBatchWindow:   250 * time.Millisecond,
 		ReplayBudget:      160 * 1024,
 		SchemaBudget:      1350,
 		MCPServerName:     "client",
@@ -151,7 +149,6 @@ func Load(getenv func(string) string) (*Config, error) {
 	dur("AGY_GW_SESSION_TTL", &c.SessionTTL)
 	dur("AGY_GW_TOOL_RESULT_TIMEOUT", &c.ToolResultTimeout)
 	dur("AGY_GW_REQUEST_TIMEOUT", &c.RequestTimeout)
-	dur("AGY_GW_TOOL_BATCH_WINDOW", &c.ToolBatchWindow)
 	num("AGY_GW_MAX_SESSIONS", &c.MaxSessions)
 	num("AGY_GW_REPLAY_BUDGET", &c.ReplayBudget)
 	num("AGY_GW_SCHEMA_BUDGET", &c.SchemaBudget)

@@ -74,7 +74,6 @@ client ──HTTP──▶ server ──▶ session.Manager ──ACP (stdio)─
 
 边界情况：
 
-- **缺少结果。** 挂起的调用如果在下一个请求中没有收到结果，会以错误结果作答，模型会看到这个错误。
 - **重复结果。** 已经回答过的调用再次提交结果，返回 400，不会第二次交给模型。
 - **工具超时。** 等待超过 `AGY_GW_TOOL_RESULT_TIMEOUT` 的调用以超时错误结束。如果结果之后才到，会以文本形式告诉模型，不会丢失。
 - **用新消息代替结果。** 如果下一个请求在应该提交工具结果的位置带了新的用户消息，挂起的那一轮会被取消，新消息开启新的一轮。
@@ -214,7 +213,6 @@ docker build -t agy-gateway .
 | `AGY_GW_MAX_SESSIONS` | `64` | 最大会话数。满了之后淘汰最久未使用的空闲会话；没有空闲会话时请求返回 429。 |
 | `AGY_GW_TOOL_RESULT_TIMEOUT` | `170s` | 工具调用等待结果的时长。要小于 runtime 的 180 秒 MCP 上限。 |
 | `AGY_GW_REQUEST_TIMEOUT` | `15m` | 单个请求的时长上限。 |
-| `AGY_GW_TOOL_BATCH_WINDOW` | `250ms` | 收到第一个工具调用后，再等多久收集更多调用才返回。 |
 | `AGY_GW_REPLAY_BUDGET` | `163840` | 重放到新会话中的历史字节数上限。重放还会进一步缩小，使整条 prompt 的文本不超过 188,000 字节。 |
 | `AGY_GW_HARNESS_PATH` | 空 | 使用指定的 `localharness_external`，而不是 runtime 旁边的那个。 |
 | `AGY_GW_HARNESS_PATCH_CMD` | 空（关闭） | 启动前给 harness 副本打补丁，见 [可选：更大的上下文窗口](#可选更大的上下文窗口)。 |
@@ -234,7 +232,7 @@ docker build -t agy-gateway .
 | 内容 | 文本，以及 `data:` base64 URL 形式的图片。 |
 | `tools` | `function` 类型，映射为原生 MCP 工具。 |
 | `tool_choice` | 只支持 `auto` 和 `none`。 |
-| `parallel_tool_calls` | 设为 `false` 时每个响应只返回一个调用，下一个在下一轮返回。 |
+| `parallel_tool_calls` | 接受但忽略：runtime 逐个执行调用，所以每个响应只返回一个调用，下一个在下一轮返回。 |
 | `stream_options.include_usage` | 支持。用量 chunk 是最后一个 chunk，`choices` 为空。 |
 | `usage` | runtime 报告的真实数值：`prompt_tokens` 是当前上下文大小，`completion_tokens` 是这一轮的输出，其中已包含 `reasoning_tokens`。每个响应都带用量，工具调用响应也一样。runtime 没有报告时省略该字段，不会编造。 |
 | `reasoning_effort` | `low`/`medium`/`high`/`xhigh` 为不带档位的模型 id 选择对应的思考档位；模型没有该档位时用默认档位。 |
@@ -362,7 +360,7 @@ AGY_GW_HARNESS_PATCH_CMD="python3 /opt/agy-patch/agy-limit-patch.py --dsh /opt/a
 
 ## 限制
 
-- **并行调用。** runtime 会把"并行"的工具调用逐个执行，所以它们通常以连续多轮、每轮一个调用的形式到达客户端。
+- **并行调用。** runtime 会把"并行"的工具调用逐个执行，所以它们以连续多轮、每轮一个调用的形式到达客户端。网关在调用发出后立即返回，不会等待收集更多调用。
 - **用量时机。** `prompt_tokens` 是最近一次模型调用之后的上下文大小（runtime 的 `usage_update`），其中包含 runtime 自带的系统提示词，大约 13–45k token。runtime 只在一轮结束时报告这一轮的输出，所以停在 `tool_calls` 的响应的 `completion_tokens` 为 0，最终响应带的是整轮的输出。不返回 `cached_tokens`：runtime 把一轮中每次模型调用的缓存读取加在一起，这个数不对应任何一条 prompt。
 - **采样参数。** 采样参数和强制工具选择无法传给 runtime。
 - **修改过的历史。** 客户端修改或截断过的历史无法应用到已有会话，会新建会话并重放历史，这不是原样还原。

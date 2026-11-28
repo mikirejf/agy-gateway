@@ -34,7 +34,6 @@ type Options struct {
 	MCPServerName string
 	TTL           time.Duration
 	MaxSessions   int
-	BatchWindow   time.Duration
 	ReplayBudget  int
 	SweepInterval time.Duration
 	Logger        *slog.Logger
@@ -79,9 +78,6 @@ type Request struct {
 	Messages   []openai.Message
 	Tools      []openai.Tool // empty when tool_choice is "none"
 	EmitThinks bool
-	// SingleToolCall answers with at most one tool call
-	// (parallel_tool_calls: false); later calls wait for the next request.
-	SingleToolCall bool
 	// JSONObject asks for a final answer that is one JSON object
 	// (response_format json_object).
 	JSONObject bool
@@ -686,17 +682,12 @@ func (m *Manager) consume(ctx context.Context, s *Session, rq *Request, em Emitt
 	sent := false
 	quota := ""
 	fail := func(err *openai.Error) (*Outcome, *Partial) { return nil, &Partial{Err: err, Sent: sent} }
-	var batch <-chan time.Time
 	for {
 		ev, ok := s.q.pop()
 		if !ok {
 			select {
 			case <-s.q.wake:
 				continue
-			case <-batch:
-				out.FinishReason = "tool_calls"
-				out.Usage = s.callUsage()
-				return out, nil
 			case <-ctx.Done():
 				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 					return fail(openai.Timeout("the request exceeded the gateway timeout"))
@@ -726,14 +717,12 @@ func (m *Manager) consume(ctx context.Context, s *Session, rq *Request, em Emitt
 			m.mu.Unlock()
 			out.ToolCalls = append(out.ToolCalls, ev.call)
 			sent = true
-			err = em.ToolCall(len(out.ToolCalls)-1, ev.call)
-			if err == nil && rq.SingleToolCall {
+			if err = em.ToolCall(0, ev.call); err == nil {
+				// Answer at once: the runtime issues MCP calls one at a time, so
+				// waiting for more calls only delays this one.
 				out.FinishReason = "tool_calls"
 				out.Usage = s.callUsage()
 				return out, nil
-			}
-			if batch == nil {
-				batch = time.After(m.opt.BatchWindow)
 			}
 		case evQuota:
 			quota = ev.text
@@ -749,12 +738,6 @@ func (m *Manager) consume(ctx context.Context, s *Session, rq *Request, em Emitt
 				return fail(openai.UsageLimit(at, now))
 			}
 			out.FinishReason = finishReason(ev.stop)
-			if len(out.ToolCalls) > 0 {
-				// The turn ended while calls were being batched (the bridge
-				// settled them). The client already saw the calls; their
-				// results will start a new turn as late results.
-				out.FinishReason = "tool_calls"
-			}
 			out.Usage = s.turnUsage(ev.usage)
 			return out, nil
 		}

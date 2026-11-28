@@ -61,8 +61,6 @@ func startEnv(t *testing.T, mutate func(*config.Config), agent *acptest.Agent) *
 			return dir + "/work"
 		case "AGY_GW_RUNTIME_HOME":
 			return dir + "/home"
-		case "AGY_GW_TOOL_BATCH_WINDOW":
-			return "50ms"
 		}
 		return ""
 	})
@@ -588,113 +586,62 @@ func TestStreamingToolLoop(t *testing.T) {
 	}
 }
 
-func TestParallelAndConsecutiveCalls(t *testing.T) {
-	e := newEnv(t, nil)
-	e.agent.OnPrompt(func(t *acptest.Turn) (sdk.StopReason, error) {
-		// Two calls at once, then one more after both results.
-		var wg sync.WaitGroup
-		res := make([]acptest.ToolResult, 2)
-		errs := make([]error, 2)
-		for i, c := range []string{"Paris", "Tokyo"} {
-			wg.Go(func() { res[i], errs[i] = t.Call("get_weather", map[string]any{"city": c}) })
-		}
-		wg.Wait()
-		if err := errors.Join(errs...); err != nil {
-			return "", err
-		}
-		third, err := t.Call("get_weather", map[string]any{"city": "Oslo"})
-		if err != nil {
-			return "", err
-		}
-		return sdk.StopReasonEndTurn, t.Say(res[0].Text + "," + res[1].Text + "," + third.Text)
-	})
-	tools := []any{weatherTool}
-	msgs := []any{user("weather in Paris and Tokyo")}
-	status, r1 := e.chat(map[string]any{"model": "mock-1", "tools": tools, "messages": msgs})
-	calls := toolCalls(t, r1)
-	if status != 200 || len(calls) != 2 || finish(t, r1) != "tool_calls" {
-		t.Fatalf("want two parallel calls: %d %v", status, r1)
-	}
-	msgs = append(msgs, message(t, r1))
-	for _, c := range calls {
-		msgs = append(msgs, toolResult(as[string](t, c["id"]), as[string](t, callArgs(t, c)["city"])))
-	}
-	status, r2 := e.chat(map[string]any{"model": "mock-1", "tools": tools, "messages": msgs})
-	calls = toolCalls(t, r2)
-	if status != 200 || len(calls) != 1 || callArgs(t, calls[0])["city"] != "Oslo" {
-		t.Fatalf("want the consecutive call: %d %v", status, r2)
-	}
-	msgs = append(msgs, message(t, r2), toolResult(as[string](t, calls[0]["id"]), "Oslo"))
-	status, r3 := e.chat(map[string]any{"model": "mock-1", "tools": tools, "messages": msgs})
-	got, _ := message(t, r3)["content"].(string)
-	if status != 200 || got == "" || !strings.Contains(got, "Oslo") || !strings.Contains(got, "Paris") || !strings.Contains(got, "Tokyo") {
-		t.Fatalf("final: %d %v", status, r3)
-	}
-	if e.agent.ToolCalls() != 3 || e.app.Sessions.Len() != 1 {
-		t.Fatalf("tool calls %d, sessions %d", e.agent.ToolCalls(), e.app.Sessions.Len())
-	}
-}
-
-// TestParallelToolCallsFalse gets concurrent calls one per response.
-func TestParallelToolCallsFalse(t *testing.T) {
-	e := newEnv(t, nil)
-	e.agent.OnPrompt(func(t *acptest.Turn) (sdk.StopReason, error) {
-		var wg sync.WaitGroup
-		res := make([]acptest.ToolResult, 2)
-		for i, c := range []string{"Paris", "Tokyo"} {
-			wg.Go(func() { res[i], _ = t.Call("get_weather", map[string]any{"city": c}) })
-		}
-		wg.Wait()
-		return sdk.StopReasonEndTurn, t.Say(res[0].Text + "," + res[1].Text)
-	})
-	msgs := []any{user("both")}
-	seen := map[string]bool{}
-	for round := range 3 {
-		status, r := e.chat(map[string]any{"model": "mock-1", "parallel_tool_calls": false, "tools": []any{weatherTool}, "messages": msgs})
-		if status != 200 {
-			t.Fatalf("round %d: %d %v", round, status, r)
-		}
-		if finish(t, r) == "stop" {
-			if round != 2 || as[string](t, message(t, r)["content"]) != "Paris,Tokyo" {
-				t.Fatalf("round %d final: %v", round, r)
+// TestCallsComeOnePerResponse: the runtime runs calls one at a time, and the
+// gateway answers as soon as the first one is emitted. A script that asks
+// for two at once and a third after them gets three consecutive rounds, with
+// parallel_tool_calls set either way.
+func TestCallsComeOnePerResponse(t *testing.T) {
+	for name, parallel := range map[string]any{"unset": nil, "false": false, "true": true} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t, nil)
+			e.agent.OnPrompt(func(t *acptest.Turn) (sdk.StopReason, error) {
+				var wg sync.WaitGroup
+				res := make([]acptest.ToolResult, 2)
+				errs := make([]error, 2)
+				for i, c := range []string{"Paris", "Tokyo"} {
+					wg.Go(func() { res[i], errs[i] = t.Call("get_weather", map[string]any{"city": c}) })
+				}
+				wg.Wait()
+				if err := errors.Join(errs...); err != nil {
+					return "", err
+				}
+				third, err := t.Call("get_weather", map[string]any{"city": "Oslo"})
+				if err != nil {
+					return "", err
+				}
+				return sdk.StopReasonEndTurn, t.Say(res[0].Text + "," + res[1].Text + "," + third.Text)
+			})
+			msgs := []any{user("weather in Paris and Tokyo")}
+			seen := map[string]bool{}
+			for round := range 4 {
+				body := map[string]any{"model": "mock-1", "tools": []any{weatherTool}, "messages": msgs}
+				if parallel != nil {
+					body["parallel_tool_calls"] = parallel
+				}
+				status, r := e.chat(body)
+				if status != 200 {
+					t.Fatalf("round %d: %d %v", round, status, r)
+				}
+				if finish(t, r) == "stop" {
+					got := as[string](t, message(t, r)["content"])
+					if round != 3 || len(seen) != 3 || !strings.Contains(got, "Paris") || !strings.Contains(got, "Tokyo") || !strings.Contains(got, "Oslo") {
+						t.Fatalf("round %d final %q after %v", round, got, seen)
+					}
+					if e.agent.ToolCalls() != 3 || e.app.Sessions.Len() != 1 {
+						t.Fatalf("tool calls %d, sessions %d", e.agent.ToolCalls(), e.app.Sessions.Len())
+					}
+					return
+				}
+				calls := toolCalls(t, r)
+				if len(calls) != 1 || finish(t, r) != "tool_calls" {
+					t.Fatalf("round %d: want one call, got %d: %v", round, len(calls), r)
+				}
+				city := as[string](t, callArgs(t, calls[0])["city"])
+				seen[city] = true
+				msgs = append(msgs, message(t, r), toolResult(as[string](t, calls[0]["id"]), city))
 			}
-			return
-		}
-		calls := toolCalls(t, r)
-		if len(calls) != 1 {
-			t.Fatalf("round %d: want one call, got %d", round, len(calls))
-		}
-		city := as[string](t, callArgs(t, calls[0])["city"])
-		seen[city] = true
-		msgs = append(msgs, message(t, r), toolResult(as[string](t, calls[0]["id"]), city))
-	}
-	t.Fatalf("never finished; saw %v", seen)
-}
-
-// TestMissingResultIsReportedAsError answers only one of two calls.
-func TestMissingResultIsReportedAsError(t *testing.T) {
-	e := newEnv(t, nil)
-	e.agent.OnPrompt(weatherAgent)
-	e.agent.OnPrompt(func(t *acptest.Turn) (sdk.StopReason, error) {
-		var wg sync.WaitGroup
-		res := make([]acptest.ToolResult, 2)
-		for i, c := range []string{"Paris", "Tokyo"} {
-			wg.Go(func() { res[i], _ = t.Call("get_weather", map[string]any{"city": c}) })
-		}
-		wg.Wait()
-		return sdk.StopReasonEndTurn, t.Say(fmt.Sprintf("%v|%v", res[0].IsError, res[1].IsError))
-	})
-	msgs := []any{user("go")}
-	_, r1 := e.chat(map[string]any{"model": "mock-1", "tools": []any{weatherTool}, "messages": msgs})
-	calls := toolCalls(t, r1)
-	if len(calls) != 2 {
-		t.Fatalf("calls: %v", r1)
-	}
-	msgs = append(msgs, message(t, r1), toolResult(as[string](t, calls[0]["id"]), "ok"))
-	_, r2 := e.chat(map[string]any{"model": "mock-1", "tools": []any{weatherTool}, "messages": msgs})
-	got := as[string](t, message(t, r2)["content"])
-	if got != "false|true" && got != "true|false" {
-		t.Fatalf("one result must be an error: %q", got)
+			t.Fatalf("never finished; saw %v", seen)
+		})
 	}
 }
 
@@ -1867,71 +1814,6 @@ func TestToolResultImages(t *testing.T) {
 				}
 			})
 		}
-	}
-}
-
-// TestToolResultImagesInParallelCalls: Droid's image messages do not name
-// their result. As many messages as results pair up in order; otherwise all
-// images go to the last result.
-func TestToolResultImagesInParallelCalls(t *testing.T) {
-	for name, c := range map[string]struct {
-		images [][]string // the image messages, by image data
-		want   []string   // each result's images, in call order
-		note   bool       // the last result says the images may not be its own
-	}{
-		"every result has images":         {[][]string{{"a"}, {"b", "c"}}, []string{"image/png:a", "image/png:b,image/png:c"}, false},
-		"one of two results has an image": {[][]string{{"a"}}, []string{"", "image/png:a"}, true},
-	} {
-		t.Run(name, func(t *testing.T) {
-			// Both calls must land in one response, also under -race.
-			e := newEnv(t, func(c *config.Config) { c.ToolBatchWindow = time.Second })
-			e.agent.OnPrompt(func(t *acptest.Turn) (sdk.StopReason, error) {
-				var wg sync.WaitGroup
-				res := make([]acptest.ToolResult, 2)
-				errs := make([]error, 2)
-				for i, city := range []string{"Paris", "Tokyo"} {
-					wg.Go(func() { res[i], errs[i] = t.Call("get_weather", map[string]any{"city": city}) })
-				}
-				wg.Wait()
-				if err := errors.Join(errs...); err != nil {
-					return "", err
-				}
-				text := func(r acptest.ToolResult) string { return strings.SplitN(r.Text, "\n", 2)[0] }
-				note := strings.Contains(res[0].Text+res[1].Text, "did not say which")
-				return sdk.StopReasonEndTurn, t.Say(fmt.Sprintf("%s=[%s];%s=[%s];note=%v", text(res[0]), imageText(res[0]), text(res[1]), imageText(res[1]), note))
-			})
-			msgs := []any{user("weather in Paris and Tokyo")}
-			body := func() map[string]any {
-				return map[string]any{"model": "mock-1", "tools": []any{weatherTool}, "messages": msgs}
-			}
-			_, r1 := e.chat(body())
-			calls := toolCalls(t, r1)
-			if len(calls) != 2 {
-				t.Fatalf("want two parallel calls: %v", r1)
-			}
-			msgs = append(msgs, message(t, r1))
-			want := map[string]string{}
-			for i, call := range calls {
-				city := as[string](t, callArgs(t, call)["city"])
-				msgs = append(msgs, toolResult(as[string](t, call["id"]), city))
-				want[city] = c.want[i]
-			}
-			for _, data := range c.images {
-				var urls []string
-				for _, d := range data {
-					urls = append(urls, pngURL(d))
-				}
-				msgs = append(msgs, toolImages(urls...))
-			}
-			status, r2 := e.chat(body())
-			wantText := fmt.Sprintf("Paris=[%s];Tokyo=[%s];note=%v", want["Paris"], want["Tokyo"], c.note)
-			if status != 200 || message(t, r2)["content"] != wantText {
-				t.Fatalf("want %q: %d %v", wantText, status, r2)
-			}
-			if ids := e.agent.Sessions(); len(ids) != 1 || len(e.agent.PromptsOf(ids[0])) != 1 {
-				t.Fatalf("the turn must continue, not restart: %v", ids)
-			}
-		})
 	}
 }
 

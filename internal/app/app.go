@@ -81,7 +81,6 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, version stri
 		MCPServerName: cfg.MCPServerName,
 		TTL:           cfg.SessionTTL,
 		MaxSessions:   cfg.MaxSessions,
-		BatchWindow:   cfg.ToolBatchWindow,
 		ReplayBudget:  cfg.ReplayBudget,
 		Logger:        log.With(slog.String("component", "session")),
 	})

@@ -115,19 +115,14 @@ native MCP bridge.
 
 Edge cases:
 
-- **Missing result.** A pending call that gets no result in the next request
-  is answered with an error result, and the model sees that error.
 - **Duplicate result.** A result for a call that was already answered
   returns 400 instead of reaching the model a second time.
 - **Images in tool results.** Droid sends a tool's images (for example Read
   on a screenshot) as a user message after the tool results that starts with
   "Image content from tool result:". The gateway hands those images to the
-  waiting tool call as MCP image content, so the turn goes on. The message
-  does not say which result it belongs to: when every result in the batch
-  has one they pair up in order; otherwise all images go to the last result,
-  which says so. PDFs from tool results are not supported (Droid sends them
-  as `file` parts, which the gateway rejects), so leave PDF support off for
-  the model in Droid.
+  waiting tool call as MCP image content, so the turn goes on. PDFs from tool results are not supported (Droid sends
+  them as `file` parts, which the gateway rejects), so leave PDF support off
+  for the model in Droid.
 - **Tool timeout.** A call that waits longer than `AGY_GW_TOOL_RESULT_TIMEOUT`
   resolves as a timeout error. If its result arrives later, it is reported to
   the model as text instead of being lost.
@@ -346,7 +341,6 @@ them all with their defaults.
 | `AGY_GW_MAX_SESSIONS` | `64` | Maximum number of sessions. When full, the least recently used idle session is evicted. If none is idle, the request gets 429. |
 | `AGY_GW_TOOL_RESULT_TIMEOUT` | `170s` | How long a tool call waits for its result. Keep it below the runtime's 180 s MCP limit. |
 | `AGY_GW_REQUEST_TIMEOUT` | `15m` | Upper bound for one request. |
-| `AGY_GW_TOOL_BATCH_WINDOW` | `250ms` | How long to wait after the first tool call for more calls before answering. |
 | `AGY_GW_REPLAY_BUDGET` | `163840` | Bytes of transcript replayed into a replacement session. The replay shrinks further so the whole prompt stays under 188,000 bytes. |
 | `AGY_GW_HARNESS_PATH` | empty | Use this `localharness_external` instead of the one next to the runtime. |
 | `AGY_GW_HARNESS_PATCH_CMD` | empty (off) | Patch a copy of the harness before starting; see [Optional: larger context window](#optional-larger-context-window). |
@@ -366,7 +360,7 @@ them all with their defaults.
 | Content | Text parts, plus images as `data:` base64 URLs. |
 | `tools` | Type `function`, mapped to native MCP tools. |
 | `tool_choice` | `auto` and `none` only. |
-| `parallel_tool_calls` | `false` answers with one call per response; the next call follows in the next round. |
+| `parallel_tool_calls` | Accepted and ignored: every response carries one call, because the runtime runs calls one at a time. The next call follows in the next round. |
 | `stream_options.include_usage` | Supported. The usage chunk is the last chunk and has empty `choices`. |
 | `usage` | Real runtime counts: `prompt_tokens` is the current context size, `completion_tokens` the turn's output, and `reasoning_tokens` is included in it. Every response has it, tool-call responses too. If the runtime reports none, the field is omitted rather than invented. |
 | `reasoning_effort` | `low`/`medium`/`high`/`xhigh` selects the matching thinking variant of a model id without one; a model without that level runs at its default. |
@@ -557,7 +551,8 @@ gateway falls back to the official harness and `/readyz` reports
 ## Limitations
 
 - **Parallel calls.** The runtime runs "parallel" tool calls one at a time, so
-  they usually reach the client as consecutive rounds, each with one call.
+  they reach the client as consecutive rounds, each with one call. The gateway
+  answers as soon as a call is emitted and does not wait to collect more.
 - **Usage timing.** `prompt_tokens` is the size of the context after the
   latest model call (the runtime's `usage_update`), including its built-in
   system prompt, roughly 13–45k tokens. The runtime reports a turn's output
