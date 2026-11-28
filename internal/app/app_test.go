@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1666,5 +1667,225 @@ func TestStreamedArgumentsKeepCharacters(t *testing.T) {
 	}
 	if args.City != city {
 		t.Fatalf("stream changed %q to %q", city, args.City)
+	}
+}
+
+// toolImages is the user message Droid's Chat Completions serializer adds
+// after the tool messages for each result that returned images.
+func toolImages(urls ...string) map[string]any {
+	parts := []any{map[string]any{"type": "text", "text": "Image content from tool result:"}}
+	for _, u := range urls {
+		parts = append(parts, map[string]any{"type": "image_url", "image_url": map[string]any{"url": u, "detail": "auto"}})
+	}
+	return map[string]any{"role": "user", "content": parts}
+}
+
+// pngURL is a data: URL of a PNG image whose bytes are data.
+func pngURL(data string) string {
+	return "data:image/png;base64," + base64.StdEncoding.EncodeToString([]byte(data))
+}
+
+// imageText lists a tool result's images as mime:data.
+func imageText(r acptest.ToolResult) string {
+	parts := make([]string, 0, len(r.Images))
+	for _, img := range r.Images {
+		parts = append(parts, img.MIMEType+":"+string(img.Data))
+	}
+	return strings.Join(parts, ",")
+}
+
+// TestToolResultImages is what Droid sends for a tool that returned images:
+// the tool message with the result's text ("" for images only), then a user
+// message with the images. The waiting call must get both, and the turn
+// must go on.
+func TestToolResultImages(t *testing.T) {
+	for _, streaming := range []bool{false, true} {
+		for _, c := range []struct {
+			text   string
+			images int
+		}{{"screenshot captured", 1}, {"", 3}} {
+			t.Run(fmt.Sprintf("stream=%v/images=%d", streaming, c.images), func(t *testing.T) {
+				e := newEnv(t, nil)
+				results := make(chan acptest.ToolResult, 1)
+				e.agent.OnPrompt(func(t *acptest.Turn) (sdk.StopReason, error) {
+					if strings.Contains(t.Text(), "Image content from tool result:") {
+						return sdk.StopReasonEndTurn, t.Say("new prompt")
+					}
+					r, err := t.Call("get_weather", map[string]any{"city": "Paris"})
+					if err != nil {
+						r = acptest.ToolResult{Text: err.Error(), IsError: true}
+					}
+					results <- r
+					return sdk.StopReasonEndTurn, t.Say("native result=" + r.Text)
+				})
+				msgs := []any{user("inspect screenshot")}
+				body := func() map[string]any {
+					return map[string]any{"model": "mock-1", "tools": []any{weatherTool}, "messages": msgs}
+				}
+				_, r1 := e.chat(body())
+				calls := toolCalls(t, r1)
+				if len(calls) != 1 {
+					t.Fatalf("calls: %v", r1)
+				}
+				var urls, want []string
+				for i := range c.images {
+					urls = append(urls, pngURL(fmt.Sprint("png-", i)))
+					want = append(want, fmt.Sprint("image/png:png-", i))
+				}
+				msgs = append(msgs, message(t, r1), toolResult(as[string](t, calls[0]["id"]), c.text), toolImages(urls...))
+				var got string
+				if streaming {
+					s := e.stream(body())
+					if s.status != 200 {
+						t.Fatalf("%d %v", s.status, s.errors)
+					}
+					got, _, _, _ = s.assemble(t)
+				} else {
+					status, r2 := e.chat(body())
+					if status != 200 {
+						t.Fatalf("%d %v", status, r2)
+					}
+					got = as[string](t, message(t, r2)["content"])
+				}
+				r := <-results
+				if r.IsError || r.Text != c.text || imageText(r) != strings.Join(want, ",") {
+					t.Fatalf("tool result: %+v", r)
+				}
+				if got != "native result="+c.text {
+					t.Fatalf("reply: %q", got)
+				}
+				if ids := e.agent.Sessions(); len(ids) != 1 || len(e.agent.PromptsOf(ids[0])) != 1 {
+					t.Fatalf("the turn must continue, not restart: %v", ids)
+				}
+			})
+		}
+	}
+}
+
+// TestToolResultImagesInParallelCalls: Droid's image messages do not name
+// their result. As many messages as results pair up in order; otherwise all
+// images go to the last result.
+func TestToolResultImagesInParallelCalls(t *testing.T) {
+	for name, c := range map[string]struct {
+		images [][]string // the image messages, by image data
+		want   []string   // each result's images, in call order
+		note   bool       // the last result says the images may not be its own
+	}{
+		"every result has images":         {[][]string{{"a"}, {"b", "c"}}, []string{"image/png:a", "image/png:b,image/png:c"}, false},
+		"one of two results has an image": {[][]string{{"a"}}, []string{"", "image/png:a"}, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			// Both calls must land in one response, also under -race.
+			e := newEnv(t, func(c *config.Config) { c.ToolBatchWindow = time.Second })
+			e.agent.OnPrompt(func(t *acptest.Turn) (sdk.StopReason, error) {
+				var wg sync.WaitGroup
+				res := make([]acptest.ToolResult, 2)
+				errs := make([]error, 2)
+				for i, city := range []string{"Paris", "Tokyo"} {
+					wg.Go(func() { res[i], errs[i] = t.Call("get_weather", map[string]any{"city": city}) })
+				}
+				wg.Wait()
+				if err := errors.Join(errs...); err != nil {
+					return "", err
+				}
+				text := func(r acptest.ToolResult) string { return strings.SplitN(r.Text, "\n", 2)[0] }
+				note := strings.Contains(res[0].Text+res[1].Text, "did not say which")
+				return sdk.StopReasonEndTurn, t.Say(fmt.Sprintf("%s=[%s];%s=[%s];note=%v", text(res[0]), imageText(res[0]), text(res[1]), imageText(res[1]), note))
+			})
+			msgs := []any{user("weather in Paris and Tokyo")}
+			body := func() map[string]any {
+				return map[string]any{"model": "mock-1", "tools": []any{weatherTool}, "messages": msgs}
+			}
+			_, r1 := e.chat(body())
+			calls := toolCalls(t, r1)
+			if len(calls) != 2 {
+				t.Fatalf("want two parallel calls: %v", r1)
+			}
+			msgs = append(msgs, message(t, r1))
+			want := map[string]string{}
+			for i, call := range calls {
+				city := as[string](t, callArgs(t, call)["city"])
+				msgs = append(msgs, toolResult(as[string](t, call["id"]), city))
+				want[city] = c.want[i]
+			}
+			for _, data := range c.images {
+				var urls []string
+				for _, d := range data {
+					urls = append(urls, pngURL(d))
+				}
+				msgs = append(msgs, toolImages(urls...))
+			}
+			status, r2 := e.chat(body())
+			wantText := fmt.Sprintf("Paris=[%s];Tokyo=[%s];note=%v", want["Paris"], want["Tokyo"], c.note)
+			if status != 200 || message(t, r2)["content"] != wantText {
+				t.Fatalf("want %q: %d %v", wantText, status, r2)
+			}
+			if ids := e.agent.Sessions(); len(ids) != 1 || len(e.agent.PromptsOf(ids[0])) != 1 {
+				t.Fatalf("the turn must continue, not restart: %v", ids)
+			}
+		})
+	}
+}
+
+// TestToolResultImagesWithOtherInput: what follows the tool messages decides
+// whether the turn goes on. A Droid notice joins the last result as text
+// does; a user's own image upload is new input that cancels the turn, image
+// messages and all.
+func TestToolResultImagesWithOtherInput(t *testing.T) {
+	upload := map[string]any{"role": "user", "content": []any{
+		map[string]any{"type": "text", "text": "look at this"},
+		map[string]any{"type": "image_url", "image_url": map[string]any{"url": pngURL("upload")}},
+	}}
+	for name, c := range map[string]struct {
+		after []any
+		want  string // the reply
+	}{
+		"droid notice":                  {[]any{toolImages(pngURL("a")), notice(droidNotice)}, "native images=image/png:a notice=true"},
+		"user upload":                   {[]any{upload}, "new turn images=1"},
+		"image message, then an upload": {[]any{toolImages(pngURL("a")), upload}, "new turn images=2"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t, nil)
+			results := make(chan acptest.ToolResult, 1)
+			e.agent.OnPrompt(func(t *acptest.Turn) (sdk.StopReason, error) {
+				if strings.Contains(t.Text(), "look at this") {
+					n := 0
+					for _, b := range t.Prompt {
+						if b.Image != nil {
+							n++
+						}
+					}
+					return sdk.StopReasonEndTurn, t.Say(fmt.Sprintf("new turn images=%d", n))
+				}
+				r, err := t.Call("get_weather", map[string]any{"city": "Paris"})
+				if err != nil {
+					r = acptest.ToolResult{Text: err.Error(), IsError: true}
+				}
+				results <- r
+				if r.IsError {
+					<-t.Ctx.Done()
+					return sdk.StopReasonCancelled, nil
+				}
+				return sdk.StopReasonEndTurn, t.Say(fmt.Sprintf("native images=%s notice=%v", imageText(r), strings.Contains(r.Text, "Background task completed")))
+			})
+			msgs := []any{user("inspect screenshot")}
+			body := func() map[string]any {
+				return map[string]any{"model": "mock-1", "tools": []any{weatherTool}, "messages": msgs}
+			}
+			_, r1 := e.chat(body())
+			calls := toolCalls(t, r1)
+			if len(calls) != 1 {
+				t.Fatalf("calls: %v", r1)
+			}
+			msgs = append(msgs, message(t, r1), toolResult(as[string](t, calls[0]["id"]), "screenshot captured"))
+			msgs = append(msgs, c.after...)
+			status, r2 := e.chat(body())
+			if status != 200 || message(t, r2)["content"] != c.want {
+				t.Fatalf("want %q: %d %v", c.want, status, r2)
+			}
+			if r := <-results; r.IsError != strings.HasPrefix(c.want, "new turn") {
+				t.Fatalf("tool result: %+v", r)
+			}
+		})
 	}
 }

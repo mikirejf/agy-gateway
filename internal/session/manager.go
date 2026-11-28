@@ -6,6 +6,7 @@ package session
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -765,9 +766,11 @@ func (s *Session) emit(c *bridge.Call) {
 }
 
 // resolve hands tool results to the calls waiting in the bridge. It returns
-// the input that is not a result for a waiting call. User text that follows
-// the results (Droid appends one when a background task ends) is not
-// returned: a running turn takes no new prompt, so it joins the last result.
+// the input that is not a result for a waiting call. Two kinds of user
+// message after the results are not returned, because a running turn takes no
+// new prompt: Droid's messages carrying the results' images join their
+// results, and user text (Droid appends one when a background task ends)
+// joins the last result.
 func (s *Session) resolve(input []openai.Message) ([]openai.Message, *openai.Error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -784,21 +787,27 @@ func (s *Session) resolve(input []openai.Message) ([]openai.Message, *openai.Err
 		}
 		rest = append(rest, msg)
 	}
+	var images [][]bridge.Image // by result
 	if n := len(results); n > 0 && n == lastResult+1 {
-		if note, ok := userNote(rest); ok {
+		found, after := toolImages(rest)
+		note, isNote := userNote(after)
+		if len(after) == 0 || isNote {
+			images = s.matchImages(results, found)
+			rest = nil
+		}
+		if isNote {
 			last := &results[len(results)-1]
 			last.Content = openai.TextContent(last.Content.Text() + "\n\n[message from the client]: " + note)
-			rest = nil
 		}
 	}
 	if len(rest) > 0 {
 		return rest, nil
 	}
-	for _, msg := range results {
+	for i, msg := range results {
 		c := s.emitted[msg.ToolCallID]
 		delete(s.emitted, c.ID)
 		s.answered[c.ID] = true
-		c.Resolve(bridge.Result{Content: msg.Content.Text()})
+		c.Resolve(bridge.Result{Content: msg.Content.Text(), Images: images[i]})
 	}
 	// OpenAI clients answer every call of a response; any call left without
 	// a result is reported to the model as an error so the turn can go on.
@@ -808,6 +817,71 @@ func (s *Session) resolve(input []openai.Message) ([]openai.Message, *openai.Err
 		c.Resolve(bridge.Result{Content: "The client returned no result for this tool call.", IsError: true})
 	}
 	return nil, nil
+}
+
+// matchImages pairs Droid's image messages with the results they came from.
+// Droid sends one message per result that had images, in result order, and
+// nothing in a message or a result names the other. With as many messages as
+// results they pair up; otherwise every image goes to the last result, which
+// says so.
+func (s *Session) matchImages(results []openai.Message, found [][]bridge.Image) [][]bridge.Image {
+	out := make([][]bridge.Image, len(results))
+	if len(found) == len(results) {
+		copy(out, found)
+		return out
+	}
+	for _, imgs := range found {
+		out[len(out)-1] = append(out[len(out)-1], imgs...)
+	}
+	if len(found) > 0 && len(results) > 1 {
+		last := &results[len(results)-1]
+		last.Content = openai.TextContent(last.Content.Text() + "\n\n[the client did not say which of the parallel tool calls returned the attached images]")
+		s.m.log.Info("tool result images could not be matched to their results; attaching them to the last result",
+			logSession(s.id), slog.Int("results", len(results)), slog.Int("image_messages", len(found)))
+	}
+	return out
+}
+
+// toolImageMarker opens the user message Droid's Chat Completions serializer
+// adds after the tool messages for each result that returned images.
+const toolImageMarker = "Image content from tool result:"
+
+// toolImages takes the leading run of Droid's tool image messages off msgs
+// and returns their images, one slice per message, and the messages left.
+func toolImages(msgs []openai.Message) (images [][]bridge.Image, rest []openai.Message) {
+	for i, m := range msgs {
+		imgs, ok := toolImageMessage(m)
+		if !ok {
+			return images, msgs[i:]
+		}
+		images = append(images, imgs)
+	}
+	return images, nil
+}
+
+// toolImageMessage reports whether m is a Droid tool image message: the
+// marker text followed only by base64 data: images.
+func toolImageMessage(m openai.Message) ([]bridge.Image, bool) {
+	parts := m.Content.Parts
+	if m.Role != "user" || len(parts) < 2 || parts[0].Type != "text" || parts[0].Text != toolImageMarker {
+		return nil, false
+	}
+	imgs := make([]bridge.Image, 0, len(parts)-1)
+	for _, p := range parts[1:] {
+		if p.Type != "image_url" {
+			return nil, false
+		}
+		mime, data, ok := parseDataURL(p.ImageURL.URL)
+		if !ok {
+			return nil, false
+		}
+		raw, err := base64.StdEncoding.DecodeString(data)
+		if err != nil {
+			return nil, false
+		}
+		imgs = append(imgs, bridge.Image{MIMEType: mime, Data: raw})
+	}
+	return imgs, true
 }
 
 // userNote joins the text of user messages that carry only text.

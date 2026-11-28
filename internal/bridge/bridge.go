@@ -28,6 +28,26 @@ import (
 type Result struct {
 	Content string
 	IsError bool
+	Images  []Image
+}
+
+// Image is one image a tool returned.
+type Image struct {
+	MIMEType string
+	Data     []byte // raw bytes, not base64
+}
+
+// content renders the result as MCP content: the text, then the images.
+// A result of images only has no text block.
+func (r Result) content() []mcp.Content {
+	var out []mcp.Content
+	if r.Content != "" || len(r.Images) == 0 {
+		out = append(out, &mcp.TextContent{Text: r.Content})
+	}
+	for _, img := range r.Images {
+		out = append(out, &mcp.ImageContent{Data: img.Data, MIMEType: img.MIMEType})
+	}
+	return out
 }
 
 // Call is one tool invocation by the model, waiting for its result.
@@ -212,8 +232,7 @@ func (b *Bridge) handle(t *Tenant) mcp.ToolHandler {
 		for {
 			select {
 			case r := <-call.result:
-				res := &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: r.Content}}, IsError: r.IsError}
-				return res, nil
+				return &mcp.CallToolResult{Content: r.content(), IsError: r.IsError}, nil
 			case <-tick.C:
 				notify("still waiting for the client")
 			case <-timeout.C:

@@ -1,6 +1,7 @@
 package bridge
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -145,6 +146,39 @@ func TestCallRoundTrip(t *testing.T) {
 	res, err := cs.CallTool(t.Context(), params)
 	if err != nil || res.IsError || text(t, res) != "hi back" {
 		t.Fatalf("result: %v %v", res, err)
+	}
+}
+
+func TestCallReturnsImages(t *testing.T) {
+	_, tn, s, url := setup(t, 5*time.Second)
+	cs := connect(t, url, tn.Secret)
+	png := []byte("\x89PNG")
+	for _, c := range []struct {
+		name string
+		text string
+		want int // content blocks
+	}{
+		{"with text", "screenshot taken", 3},
+		{"images only", "", 2},
+	} {
+		go func() {
+			call := <-s.calls
+			call.Resolve(Result{Content: c.text, Images: []Image{{MIMEType: "image/png", Data: png}, {MIMEType: "image/jpeg", Data: []byte("jpg")}}})
+		}()
+		res, err := cs.CallTool(t.Context(), &mcp.CallToolParams{Name: "echo", Arguments: map[string]any{}})
+		if err != nil || res.IsError || len(res.Content) != c.want {
+			t.Fatalf("%s: result %+v %v", c.name, res, err)
+		}
+		if c.text != "" && text(t, res) != c.text {
+			t.Fatalf("%s: text %q", c.name, text(t, res))
+		}
+		img, ok := res.Content[c.want-2].(*mcp.ImageContent)
+		if !ok || img.MIMEType != "image/png" || !bytes.Equal(img.Data, png) {
+			t.Fatalf("%s: first image %#v", c.name, res.Content[c.want-2])
+		}
+		if img, ok := res.Content[c.want-1].(*mcp.ImageContent); !ok || img.MIMEType != "image/jpeg" || string(img.Data) != "jpg" {
+			t.Fatalf("%s: second image %#v", c.name, res.Content[c.want-1])
+		}
 	}
 }
 

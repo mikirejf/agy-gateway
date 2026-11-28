@@ -114,7 +114,15 @@ Edge cases:
   is answered with an error result, and the model sees that error.
 - **Duplicate result.** A result for a call that was already answered
   returns 400 instead of reaching the model a second time.
-- **Tool timeout.** A call that waits longer than `AGY_GW_TOOL_RESULT_TIMEOUT`
+- **Images in tool results.** Droid sends a tool's images (for example Read
+  on a screenshot) as a user message after the tool results that starts with
+  "Image content from tool result:". The gateway hands those images to the
+  waiting tool call as MCP image content, so the turn goes on. The message
+  does not say which result it belongs to: when every result in the batch
+  has one they pair up in order; otherwise all images go to the last result,
+  which says so. PDFs from tool results are not supported (Droid sends them
+  as `file` parts, which the gateway rejects), so leave PDF support off for
+  the model in Droid.- **Tool timeout.** A call that waits longer than `AGY_GW_TOOL_RESULT_TIMEOUT`
   resolves as a timeout error. If its result arrives later, it is reported to
   the model as text instead of being lost.
 - **New message instead of results.** If the next request carries a new user

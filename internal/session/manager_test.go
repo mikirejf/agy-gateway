@@ -1,6 +1,7 @@
 package session
 
 import (
+	"slices"
 	"testing"
 
 	"github.com/sujoshua/agy-gateway/internal/openai"
@@ -40,6 +41,45 @@ func TestUserNote(t *testing.T) {
 	} {
 		if got, ok := userNote(c.in); got != c.want || ok != c.ok {
 			t.Errorf("%s: got %q %v, want %q %v", name, got, ok, c.want, c.ok)
+		}
+	}
+}
+
+func TestToolImages(t *testing.T) {
+	img := func(url string) openai.Part {
+		return openai.Part{Type: "image_url", ImageURL: &openai.ImageURL{URL: url}}
+	}
+	user := func(parts ...openai.Part) openai.Message {
+		return openai.Message{Role: "user", Content: openai.Content{Set: true, Parts: parts}}
+	}
+	marker := openai.Part{Type: "text", Text: toolImageMarker}
+	png := "data:image/png;base64,iVBORw0KGgo="
+	for name, c := range map[string]struct {
+		in     []openai.Message
+		images []int // images per message taken
+		rest   int
+	}{
+		"two messages":        {[]openai.Message{user(marker, img(png)), user(marker, img(png), img(png))}, []int{1, 2}, 0},
+		"then text":           {[]openai.Message{user(marker, img(png)), msg("user", "note")}, []int{1}, 1},
+		"upload":              {[]openai.Message{user(openai.Part{Type: "text", Text: "look"}, img(png))}, nil, 1},
+		"named source":        {[]openai.Message{user(openai.Part{Type: "text", Text: "Image content from Read:"}, img(png))}, nil, 1},
+		"marker only":         {[]openai.Message{user(marker)}, nil, 1},
+		"marker and text":     {[]openai.Message{user(marker, img(png), openai.Part{Type: "text", Text: "x"})}, nil, 1},
+		"not base64":          {[]openai.Message{user(marker, img("data:image/png;base64,%%%"))}, nil, 1},
+		"upload, then marker": {[]openai.Message{msg("user", "note"), user(marker, img(png))}, nil, 2},
+	} {
+		images, rest := toolImages(c.in)
+		var counts []int
+		for _, imgs := range images {
+			counts = append(counts, len(imgs))
+			for _, i := range imgs {
+				if i.MIMEType != "image/png" || string(i.Data) != "\x89PNG\r\n\x1a\n" {
+					t.Errorf("%s: image %+v", name, i)
+				}
+			}
+		}
+		if !slices.Equal(counts, c.images) || len(rest) != c.rest {
+			t.Errorf("%s: images %v, rest %d; want %v, %d", name, counts, len(rest), c.images, c.rest)
 		}
 	}
 }

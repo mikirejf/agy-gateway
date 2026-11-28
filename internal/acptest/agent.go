@@ -426,6 +426,7 @@ func (t *Turn) Think(text string) error { return t.update(sdk.UpdateAgentThought
 type ToolResult struct {
 	Text    string
 	IsError bool
+	Images  []*mcp.ImageContent
 }
 
 // Call runs a tool of the gateway's MCP server the way the runtime does:
@@ -467,12 +468,16 @@ func (t *Turn) Call(name string, args map[string]any) (ToolResult, error) {
 		return ToolResult{}, err
 	}
 	var b strings.Builder
+	var images []*mcp.ImageContent
 	for _, c := range res.Content {
-		if tc, ok := c.(*mcp.TextContent); ok {
-			b.WriteString(tc.Text)
+		switch c := c.(type) {
+		case *mcp.TextContent:
+			b.WriteString(c.Text)
+		case *mcp.ImageContent:
+			images = append(images, c)
 		}
 	}
-	return ToolResult{Text: b.String(), IsError: res.IsError}, nil
+	return ToolResult{Text: b.String(), IsError: res.IsError, Images: images}, nil
 }
 
 // RequestForeignPermission asks to run a runtime-internal tool; the
