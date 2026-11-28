@@ -10,6 +10,9 @@ when the runtime version changes.
   (`auth.type`), `acp_token.json` (mode 0600, credentials, never read or log
   it), `conversations/<sessionId>.db`, `brain/<sessionId>/` (artifacts dir).
   Mounting this directory as a volume keeps sign-in across container restarts.
+- The `agy acp` CLI (1.5.x) keeps the same `conversations/` and `brain/`
+  layout in `~/.gemini/antigravity-cli/`; on macOS its sign-in is in the
+  login keychain.
 - `authenticate {methodId: "oauth-personal"}` prints a Google authorize URL on
   stderr and listens on a random `127.0.0.1` port for the redirect. Once
   signed in, later processes need no `authenticate` call.

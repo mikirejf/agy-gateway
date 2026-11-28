@@ -52,10 +52,9 @@ type Options struct {
 	Start Starter
 	// WorkDir is where per-session working directories are created.
 	WorkDir string
-	// StateDir is the runtime state directory (~/.gemini/antigravity-acp),
-	// used only to purge conversation files of closed sessions. Empty
-	// disables purging.
-	StateDir string
+	// GeminiDir is the runtime's ~/.gemini directory, used only to purge
+	// conversation files of closed sessions. Empty disables purging.
+	GeminiDir string
 	// MCPServerFor returns the MCP server name registered for a session, or
 	// "" if none. Only tool calls into that server are approved.
 	MCPServerFor func(sessionID string) string
@@ -407,13 +406,18 @@ func (r *Runtime) CloseSession(ctx context.Context, sessionID string) {
 func (r *Runtime) RemoveWorkDir(dir string) { r.removeWorkDir(dir) }
 
 func (r *Runtime) purge(sessionID string) {
-	if r.opt.StateDir == "" || !safeID(sessionID) {
+	if r.opt.GeminiDir == "" || !safeID(sessionID) {
 		return
 	}
-	for _, suffix := range []string{".db", ".db-shm", ".db-wal", ".meta"} {
-		_ = os.Remove(filepath.Join(r.opt.StateDir, "conversations", sessionID+suffix))
+	// agy_acp_server.par keeps its state in antigravity-acp, the agy CLI's
+	// acp command in antigravity-cli.
+	for _, state := range []string{"antigravity-acp", "antigravity-cli"} {
+		dir := filepath.Join(r.opt.GeminiDir, state)
+		for _, suffix := range []string{".db", ".db-shm", ".db-wal", ".meta"} {
+			_ = os.Remove(filepath.Join(dir, "conversations", sessionID+suffix))
+		}
+		_ = os.RemoveAll(filepath.Join(dir, "brain", sessionID))
 	}
-	_ = os.RemoveAll(filepath.Join(r.opt.StateDir, "brain", sessionID))
 }
 
 func safeID(s string) bool {

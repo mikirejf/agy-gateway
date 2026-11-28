@@ -144,7 +144,7 @@ AGY_GW_RUNTIME_CMD=/opt/agy/agy_acp_server.par ./bin/agy-gateway login
 curl -s localhost:8080/v1/chat/completions -H 'Authorization: Bearer change-me' -H 'Content-Type: application/json' -d '{"model":"gemini-3.8-flash-low","messages":[{"role":"user","content":"hi"}]}'
 ```
 
-runtime 的状态（登录信息和对话）保存在 `$AGY_GW_RUNTIME_HOME/.gemini/antigravity-acp`。`AGY_GW_RUNTIME_HOME` 默认是 `$HOME`。
+runtime 的状态（登录信息和对话）保存在 `$AGY_GW_RUNTIME_HOME/.gemini/antigravity-acp`（`agy acp` 为 `.gemini/antigravity-cli`）。网关关闭会话时会删除该会话的对话文件。`AGY_GW_RUNTIME_HOME` 默认是 `$HOME`。
 
 ### 自动下载 runtime
 

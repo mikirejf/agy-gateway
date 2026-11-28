@@ -67,7 +67,7 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, version stri
 	a.Runtime = acp.New(acp.Options{
 		Start:        start,
 		WorkDir:      cfg.WorkDir,
-		StateDir:     StateDir(cfg),
+		GeminiDir:    GeminiDir(cfg),
 		MCPServerFor: func(id string) string { return a.Sessions.MCPServerName(id) },
 		Version:      version,
 		Logger:       log.With(slog.String("component", "acp")),
@@ -175,8 +175,8 @@ func (a *App) prepareHarness(ctx context.Context, cmd string) string {
 	return path
 }
 
-// StateDir is the runtime's state directory for cfg.
-func StateDir(cfg *config.Config) string {
+// GeminiDir is the runtime's ~/.gemini directory for cfg.
+func GeminiDir(cfg *config.Config) string {
 	home := cfg.RuntimeHome
 	if home == "" {
 		home, _ = os.UserHomeDir()
@@ -184,7 +184,7 @@ func StateDir(cfg *config.Config) string {
 	if home == "" {
 		return ""
 	}
-	return filepath.Join(home, ".gemini", "antigravity-acp")
+	return filepath.Join(home, ".gemini")
 }
 
 // Handler is the public OpenAI-compatible API.

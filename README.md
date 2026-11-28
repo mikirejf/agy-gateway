@@ -223,8 +223,10 @@ curl -s localhost:8080/v1/chat/completions -H 'Authorization: Bearer change-me' 
 ```
 
 The runtime keeps its state (sign-in and conversations) in
-`$AGY_GW_RUNTIME_HOME/.gemini/antigravity-acp`. `AGY_GW_RUNTIME_HOME`
-defaults to `$HOME`.
+`$AGY_GW_RUNTIME_HOME/.gemini/antigravity-acp`, or in
+`.gemini/antigravity-cli` for `agy acp`. `AGY_GW_RUNTIME_HOME` defaults to
+`$HOME`. The gateway deletes a session's conversation files when it closes
+the session.
 
 ### Automatic runtime download
 

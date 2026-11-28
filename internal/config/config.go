@@ -40,7 +40,7 @@ type Config struct {
 	// RuntimeDir holds downloaded runtimes, next to the runtime state.
 	RuntimeDir string
 	// RuntimeHome overrides HOME for the runtime so its state directory
-	// (~/.gemini/antigravity-acp) can live on a volume. Empty keeps HOME.
+	// (~/.gemini) can live on a volume. Empty keeps HOME.
 	RuntimeHome string
 	// WorkDir holds one empty working directory per ACP session.
 	WorkDir string
