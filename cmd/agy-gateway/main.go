@@ -121,9 +121,10 @@ func login(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
 			Cmd: cmd, Args: cfg.RuntimeArgs, Home: cfg.RuntimeHome, Dir: cfg.WorkDir, Env: harnessEnv(cfg),
 			Logger: log.With(slog.String("component", "runtime")),
 		}),
-		WorkDir: cfg.WorkDir,
-		Version: version,
-		Logger:  log,
+		WorkDir:   cfg.WorkDir,
+		GeminiDir: app.GeminiDir(cfg),
+		Version:   version,
+		Logger:    log,
 	}
 	tier, err := acp.Login(ctx, opt, func(ctx context.Context, authURL string) (string, error) {
 		fmt.Fprintf(os.Stderr, "Open this URL and sign in:\n\n%s\n\nThe browser then fails to load an http://127.0.0.1:... address. Paste that address here:\n", authURL)

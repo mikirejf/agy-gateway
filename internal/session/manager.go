@@ -53,6 +53,8 @@ type Manager struct {
 
 	mcpSeq atomic.Uint64 // numbers the MCP server names; create runs without mu
 
+	closing sync.WaitGroup // sessions closed whose runtime state is still being deleted
+
 	quotaMu sync.Mutex
 	quota   *Quota // last report, guarded by quotaMu
 	quotaAt time.Time
@@ -160,7 +162,8 @@ func (m *Manager) RuntimeRestarted(error) {
 	}
 }
 
-// Run sweeps idle sessions until ctx ends, then closes all sessions.
+// Run sweeps idle sessions until ctx ends, then closes all sessions and
+// waits until their runtime state is deleted.
 func (m *Manager) Run(ctx context.Context) {
 	t := time.NewTicker(m.opt.SweepInterval)
 	defer t.Stop()
@@ -168,6 +171,7 @@ func (m *Manager) Run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			m.CloseAll()
+			m.closing.Wait()
 			return
 		case <-t.C:
 			m.sweep()
@@ -217,6 +221,9 @@ func (m *Manager) close(s *Session, reason string) {
 			delete(m.calls, id)
 		}
 	}
+	// Counted before mu is released, so a shutdown that no longer finds the
+	// session still waits for its cleanup.
+	m.closing.Add(1)
 	m.mu.Unlock()
 	m.log.Info("closing session", logSession(s.id), logReason(reason))
 	m.opt.Bridge.Remove(s.tenant)
@@ -226,6 +233,7 @@ func (m *Manager) close(s *Session, reason string) {
 		m.opt.Runtime.Cancel(ctx, s.id)
 	}
 	go func() {
+		defer m.closing.Done()
 		if t != nil {
 			select {
 			case <-t.done:

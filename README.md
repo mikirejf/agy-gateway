@@ -566,8 +566,8 @@ gateway falls back to the official harness and `/readyz` reports
 - **Crash recovery.** After a runtime crash, idle sessions resume through ACP
   `session/resume`. A turn that was in flight is lost; the client gets an
   error, and its retry is replayed.
-- **Session close.** `session/close` is best effort. Runtime conversation
-  files under `/data` are not pruned by the gateway.
+- **Session close.** `session/close` is best effort; the gateway then deletes
+  the session's conversation files itself, also on shutdown.
 - **Sweep interval.** Sessions are swept once a minute.
 
 ## Development

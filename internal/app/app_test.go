@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -35,6 +36,8 @@ type env struct {
 	agent *acptest.Agent
 	app   *app.App
 	url   string
+	stop  func() // shuts the gateway down and waits until Run returns
+	home  string // AGY_GW_RUNTIME_HOME
 }
 
 func newEnv(t *testing.T, mutate func(*config.Config)) *env {
@@ -80,12 +83,13 @@ func startEnv(t *testing.T, mutate func(*config.Config), agent *acptest.Agent) *
 	done := make(chan struct{})
 	go func() { defer close(done); _ = a.Run(ctx) }()
 	srv := httptest.NewServer(a.Handler())
-	t.Cleanup(func() {
+	stop := sync.OnceFunc(func() {
 		srv.Close()
 		cancel()
 		<-done
 	})
-	return &env{t: t, agent: agent, app: a, url: srv.URL}
+	t.Cleanup(stop)
+	return &env{t: t, agent: agent, app: a, url: srv.URL, stop: stop, home: cfg.RuntimeHome}
 }
 
 func (e *env) waitReady() {
@@ -1887,5 +1891,26 @@ func TestToolResultImagesWithOtherInput(t *testing.T) {
 				t.Fatalf("tool result: %+v", r)
 			}
 		})
+	}
+}
+
+// TestShutdownPurgesClosedSessions: the gateway exits only after it has
+// deleted the runtime's files of the sessions it closed.
+func TestShutdownPurgesClosedSessions(t *testing.T) {
+	e := newEnv(t, nil)
+	if status, out := e.chat(map[string]any{"model": "mock-1", "messages": []any{user("hello")}}); status != 200 {
+		t.Fatalf("%d %v", status, out)
+	}
+	ids := e.agent.Sessions()
+	if len(ids) != 1 {
+		t.Fatalf("sessions: %v", ids)
+	}
+	brain := filepath.Join(e.home, ".gemini", "antigravity-cli", "brain", ids[0])
+	if err := os.MkdirAll(brain, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	e.stop()
+	if _, err := os.Stat(brain); !os.IsNotExist(err) {
+		t.Fatalf("the closed session's files are still there after shutdown: %v", err)
 	}
 }

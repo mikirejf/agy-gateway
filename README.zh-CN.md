@@ -237,7 +237,7 @@ docker build -t agy-gateway .
 | `parallel_tool_calls` | 设为 `false` 时每个响应只返回一个调用，下一个在下一轮返回。 |
 | `stream_options.include_usage` | 支持。用量 chunk 是最后一个 chunk，`choices` 为空。 |
 | `usage` | runtime 报告的真实数值，包括缓存和推理 token。runtime 没有报告时省略该字段，不会编造。 |
-| `reasoning_effort` | `low`/`medium`/`high` 选择对应的思考档位。 |
+| `reasoning_effort` | `low`/`medium`/`high`/`xhigh` 为不带档位的模型 id 选择对应的思考档位；模型没有该档位时用默认档位。 |
 | `finish_reason` | `stop`、`tool_calls`、`length` 和 `content_filter`。 |
 | `response_format` | `text`，以及尽力而为的 `json_object`，见下文。 |
 | `user` | 在同一个 API key 内进一步隔离会话。 |
@@ -367,7 +367,7 @@ AGY_GW_HARNESS_PATCH_CMD="python3 /opt/agy-patch/agy-limit-patch.py --dsh /opt/a
 - **采样参数。** 采样参数和强制工具选择无法传给 runtime。
 - **修改过的历史。** 客户端修改或截断过的历史无法应用到已有会话，会新建会话并重放历史，这不是原样还原。
 - **崩溃恢复。** runtime 崩溃后，空闲会话通过 ACP `session/resume` 恢复。进行中的那一轮会丢失，客户端收到错误，重试时会重放历史。
-- **关闭会话。** `session/close` 尽力而为。网关不会清理 `/data` 下 runtime 的对话文件。
+- **关闭会话。** `session/close` 尽力而为；之后网关会自行删除该会话的对话文件，关闭网关时也一样。
 - **清理间隔。** 每分钟清理一次过期会话。
 
 ## 开发
