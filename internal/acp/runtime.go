@@ -417,6 +417,7 @@ func (r *Runtime) purge(sessionID string) {
 			_ = os.Remove(filepath.Join(dir, "conversations", sessionID+suffix))
 		}
 		_ = os.RemoveAll(filepath.Join(dir, "brain", sessionID))
+		_ = os.Remove(filepath.Join(dir, "annotations", sessionID+".pbtxt"))
 	}
 }
 

@@ -16,6 +16,7 @@ func TestPurgeRemovesClosedSessionFromBothStateLayouts(t *testing.T) {
 				filepath.Join(state, "conversations", sid+".db"),
 				filepath.Join(state, "conversations", sid+".db-wal"),
 				filepath.Join(state, "brain", sid, "artifact.md"),
+				filepath.Join(state, "annotations", sid+".pbtxt"),
 			} {
 				p = filepath.Join(dir, p)
 				if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
@@ -36,6 +37,7 @@ func TestPurgeRemovesClosedSessionFromBothStateLayouts(t *testing.T) {
 			filepath.Join(state, "conversations", id+".db"),
 			filepath.Join(state, "conversations", id+".db-wal"),
 			filepath.Join(state, "brain", id),
+			filepath.Join(state, "annotations", id+".pbtxt"),
 		} {
 			if _, err := os.Stat(filepath.Join(dir, p)); !os.IsNotExist(err) {
 				t.Errorf("%s was not purged: %v", p, err)
