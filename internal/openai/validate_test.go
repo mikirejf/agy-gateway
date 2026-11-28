@@ -62,6 +62,51 @@ func TestValidateRejects(t *testing.T) {
 	}
 }
 
+func TestValidateDemotesLateSystemMessages(t *testing.T) {
+	cases := map[string]struct {
+		body  string
+		roles []string
+	}{
+		"leading stay": {
+			`{"model":"m","messages":[{"role":"system","content":"s"},{"role":"developer","content":"d"},{"role":"user","content":"hi"}]}`,
+			[]string{"system", "developer", "user"},
+		},
+		"mid-conversation become user": {
+			`{"model":"m","messages":[{"role":"system","content":"s"},{"role":"user","content":"a"},{"role":"system","content":"n1"},{"role":"user","content":"b"},{"role":"developer","content":[{"type":"text","text":"n2"}]},{"role":"user","content":"c"}]}`,
+			[]string{"system", "user", "user", "user", "user", "user"},
+		},
+		"request ending in system": {
+			`{"model":"m","tools":[{"type":"function","function":{"name":"f"}}],"messages":[{"role":"system","content":"s"},{"role":"user","content":"go"},{"role":"assistant","tool_calls":[{"id":"c","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c","content":"r"},{"role":"system","content":"Background task completed."}]}`,
+			[]string{"system", "user", "assistant", "tool", "user"},
+		},
+		"request ending in developer": {
+			`{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"x"},{"role":"developer","content":"n"}]}`,
+			[]string{"user", "assistant", "user"},
+		},
+		"no leading system": {
+			`{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"system","content":"n"}]}`,
+			[]string{"user", "user"},
+		},
+	}
+	for name, c := range cases {
+		r := decode(t, c.body)
+		if _, err := Validate(r, false); err != nil {
+			t.Errorf("%s: unexpected error %v", name, err)
+			continue
+		}
+		for i, m := range r.Messages {
+			if m.Role != c.roles[i] {
+				t.Errorf("%s: message %d is %q, want %q", name, i, m.Role, c.roles[i])
+			}
+		}
+	}
+
+	r := decode(t, `{"model":"m","messages":[{"role":"user","content":"a"},{"role":"system","content":"n"}]}`)
+	if _, err := Validate(r, false); err != nil || r.Messages[1].Content.Text() != "n" {
+		t.Errorf("the notice text must survive: %v %q", err, r.Messages[1].Content.Text())
+	}
+}
+
 func TestIgnoreSampling(t *testing.T) {
 	r := decode(t, `{"model":"m","temperature":0.2,"max_tokens":5,"stop":["x"],"messages":[{"role":"user","content":"hi"}]}`)
 	if _, err := Validate(r, true); err != nil {

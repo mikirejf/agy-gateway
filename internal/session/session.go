@@ -91,6 +91,7 @@ type Session struct {
 	toolsKey string
 	workDir  string
 	tenant   *bridge.Tenant
+	mcpName  string // name of the tenant's MCP server, "" without tools
 	q        *queue
 
 	// Fields below are guarded by m.mu.
@@ -99,6 +100,7 @@ type Session struct {
 	needsResume bool
 	lastUsed    time.Time
 	history     []string // message fingerprints the runtime has seen
+	lastCalls   []string // ids of the tool calls in the last response, in order
 	model       acp.Model
 
 	mu sync.Mutex
@@ -148,7 +150,7 @@ func (s *Session) onUpdate(n sdk.SessionNotification) {
 	case u.ToolCall != nil:
 		// Calls into the bridge surface through MCP; the ACP notification is
 		// only bookkeeping and is hidden from the client.
-		if !acp.IsOwnMCPCall(u.ToolCall.Meta, s.m.opt.MCPServerName) {
+		if !acp.IsOwnMCPCall(u.ToolCall.Meta, u.ToolCall.Kind, u.ToolCall.Title, s.mcpName) {
 			s.m.log.Debug("runtime tool call (not exposed)", logSession(s.id), logTitle(u.ToolCall.Title))
 		}
 	default:

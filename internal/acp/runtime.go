@@ -56,10 +56,11 @@ type Options struct {
 	// used only to purge conversation files of closed sessions. Empty
 	// disables purging.
 	StateDir string
-	// MCPServerName is the only MCP server whose tool calls are approved.
-	MCPServerName string
-	Version       string
-	Logger        *slog.Logger
+	// MCPServerFor returns the MCP server name registered for a session, or
+	// "" if none. Only tool calls into that server are approved.
+	MCPServerFor func(sessionID string) string
+	Version      string
+	Logger       *slog.Logger
 	// OnUpdate receives every session/update notification.
 	OnUpdate func(sdk.SessionNotification)
 	// OnRestart is called after the runtime process died, before restart.
@@ -139,8 +140,9 @@ func (r *Runtime) runOnce(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("initialize: %w", err)
 	}
+	// agy 1.5.x accepts HTTP MCP servers in session/new without advertising mcpCapabilities.http.
 	if !init.AgentCapabilities.McpCapabilities.Http {
-		return errors.New("runtime does not support HTTP MCP servers")
+		r.log.Warn("runtime does not advertise HTTP MCP support; trying anyway")
 	}
 	r.mu.Lock()
 	r.conn = conn

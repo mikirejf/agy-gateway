@@ -15,7 +15,9 @@ import (
 )
 
 // fingerprint identifies a message by what the model saw, so a client's
-// echo of an earlier response matches what the gateway recorded.
+// echo of an earlier response matches what the gateway recorded. Tool call
+// ids are left out: some clients (Droid) replace the ids the gateway issued
+// with their own.
 func fingerprint(m openai.Message) string {
 	h := sha256.New()
 	write := func(s string) {
@@ -31,11 +33,9 @@ func fingerprint(m openai.Message) string {
 		}
 	}
 	for _, tc := range m.ToolCalls {
-		write(tc.ID)
 		write(tc.Function.Name)
 		write(canonicalJSON(tc.Function.Arguments))
 	}
-	write(m.ToolCallID)
 	return hex.EncodeToString(h.Sum(nil))
 }
 

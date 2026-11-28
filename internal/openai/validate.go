@@ -22,6 +22,11 @@ const (
 // Validate checks a request against what the gateway can honor. When
 // ignoreSampling is true, sampling parameters are accepted and ignored
 // instead of rejected. It returns the normalized tool_choice.
+//
+// It also normalizes r.Messages in place: a system or developer message that
+// comes after the first message of any other role becomes a user message.
+// Droid appends such messages mid-conversation (for example "Background task
+// completed"). Only the leading ones are the system prompt.
 func Validate(r *ChatRequest, ignoreSampling bool) (ToolChoice, *Error) {
 	if strings.TrimSpace(r.Model) == "" {
 		return "", InvalidRequest("model", "model is required")
@@ -44,10 +49,25 @@ func Validate(r *ChatRequest, ignoreSampling bool) (ToolChoice, *Error) {
 	if err != nil {
 		return "", err
 	}
+	demoteLateSystem(r.Messages)
 	if err := validateMessages(r.Messages); err != nil {
 		return "", err
 	}
 	return choice, nil
+}
+
+func demoteLateSystem(msgs []Message) {
+	started := false
+	for i := range msgs {
+		switch msgs[i].Role {
+		case "system", "developer":
+			if started {
+				msgs[i].Role = "user"
+			}
+		default:
+			started = true
+		}
+	}
 }
 
 func validateUnsupported(r *ChatRequest, ignoreSampling bool) *Error {

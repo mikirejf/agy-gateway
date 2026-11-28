@@ -24,10 +24,11 @@ func TestFingerprintMatchesEchoes(t *testing.T) {
 	if fingerprint(msg("user", "hi")) == fingerprint(msg("assistant", "hi")) {
 		t.Fatal("role is not part of the fingerprint")
 	}
+	// Droid replaces issued call ids with its own when it echoes a response.
 	c := a
-	c.ToolCalls = []openai.ToolCall{call("c2", "f", `{"a":2,"b":1}`)}
-	if fingerprint(a) == fingerprint(c) {
-		t.Fatal("call id is not part of the fingerprint")
+	c.ToolCalls = []openai.ToolCall{call("call_f58cde07358238f9_0", "f", `{"a":2,"b":1}`)}
+	if fingerprint(a) != fingerprint(c) {
+		t.Fatal("a renamed call id changed the fingerprint")
 	}
 }
 

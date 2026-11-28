@@ -31,10 +31,6 @@ type PromptFunc func(t *Turn) (sdk.StopReason, error)
 
 // Agent is a fake ACP runtime. Set Prompt before the gateway sends prompts.
 type Agent struct {
-	// MCPServerName is the server name the agent stamps on tool call
-	// metadata, as the runtime does; it must match the gateway's.
-	MCPServerName string
-
 	mu       sync.Mutex
 	prompt   PromptFunc
 	conn     *sdk.AgentSideConnection
@@ -66,7 +62,7 @@ type Session struct {
 
 // New returns an agent whose turns reply "ok".
 func New() *Agent {
-	a := &Agent{MCPServerName: "client", sessions: map[string]*Session{}}
+	a := &Agent{sessions: map[string]*Session{}}
 	a.prompt = func(t *Turn) (sdk.StopReason, error) {
 		return sdk.StopReasonEndTurn, t.Say("ok")
 	}
@@ -436,11 +432,15 @@ type ToolResult struct {
 // a tool_call update, a permission request, then MCP tools/call.
 func (t *Turn) Call(name string, args map[string]any) (ToolResult, error) {
 	id := sdk.ToolCallId(fmt.Sprintf("tc-%d", t.n.Add(1)))
-	meta := map[string]any{"is_mcp_tool_call": true, "mcp": map[string]any{"server": t.agent.MCPServerName, "tool": name}}
-	if err := t.update(sdk.StartToolCall(id, t.agent.MCPServerName+"_"+name, sdk.WithStartRawInput(args))); err != nil {
+	srv := t.gatewayServer()
+	if srv == nil {
+		return ToolResult{}, errors.New("acptest: the session has no gateway MCP server")
+	}
+	meta := map[string]any{"is_mcp_tool_call": true, "mcp": map[string]any{"server": srv.Name, "tool": name}}
+	if err := t.update(sdk.StartToolCall(id, srv.Name+"_"+name, sdk.WithStartRawInput(args))); err != nil {
 		return ToolResult{}, err
 	}
-	title := t.agent.MCPServerName + "_" + name
+	title := srv.Name + "_" + name
 	perm, err := t.conn.RequestPermission(t.Ctx, sdk.RequestPermissionRequest{
 		SessionId: sdk.SessionId(t.Session.ID),
 		ToolCall:  sdk.ToolCallUpdate{ToolCallId: id, Title: &title, Meta: meta},
@@ -501,13 +501,8 @@ func (t *Turn) mcpSession() (*mcp.ClientSession, error) {
 		a.mu.Unlock()
 		return cs, nil
 	}
-	var srv *sdk.McpServerHttpInline
-	for _, m := range s.servers {
-		if m.Http != nil && m.Http.Name == a.MCPServerName {
-			srv = m.Http
-		}
-	}
 	a.mu.Unlock()
+	srv := t.gatewayServer()
 	if srv == nil {
 		return nil, errors.New("acptest: the session has no gateway MCP server")
 	}
@@ -528,6 +523,19 @@ func (t *Turn) mcpSession() (*mcp.ClientSession, error) {
 	s.mcp = cs
 	a.mu.Unlock()
 	return cs, nil
+}
+
+// gatewayServer returns the session's HTTP MCP server; the gateway
+// registers at most one per session.
+func (t *Turn) gatewayServer() *sdk.McpServerHttpInline {
+	t.agent.mu.Lock()
+	defer t.agent.mu.Unlock()
+	for _, m := range t.Session.servers {
+		if m.Http != nil {
+			return m.Http
+		}
+	}
+	return nil
 }
 
 type headerTransport struct{ h http.Header }

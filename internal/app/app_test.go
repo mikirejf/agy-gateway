@@ -1174,3 +1174,135 @@ func TestQuotaExhausted(t *testing.T) {
 	}
 	eventually(t, 5*time.Second, "sessions closed", func() bool { return e.app.Sessions.Len() == 0 })
 }
+
+// TestClientRenamedCallIDs: Droid replaces the tool call ids the gateway
+// issued with its own ("call_<16 hex>_<n>") in the echoed assistant message
+// and in the results. The results must still continue the same runtime turn.
+func TestClientRenamedCallIDs(t *testing.T) {
+	e := newEnv(t, nil)
+	e.agent.OnPrompt(weatherAgent)
+	msgs := []any{
+		map[string]any{"role": "system", "content": "You are Droid."},
+		user("<system-reminder>tool catalog</system-reminder>"),
+		user("What is the weather in Paris?"),
+	}
+	body := func() map[string]any {
+		return map[string]any{"model": "mock-1", "tools": []any{weatherTool}, "messages": msgs}
+	}
+	status, first := e.chat(body())
+	if status != 200 || finish(t, first) != "tool_calls" {
+		t.Fatalf("%d %v", status, first)
+	}
+	call := toolCalls(t, first)[0]
+	const droidID = "call_f58cde07358238f9_0"
+	echoed := map[string]any{"role": "assistant", "content": nil, "tool_calls": []any{map[string]any{
+		"id": droidID, "type": "function",
+		"function": map[string]any{"name": "get_weather", "arguments": as[map[string]any](t, call["function"])["arguments"]},
+	}}}
+	msgs = append(msgs, echoed, toolResult(droidID, `{"temp_c":17}`))
+	status, final := e.chat(body())
+	if status != 200 || message(t, final)["content"] != `Weather: Paris={"temp_c":17}(error=false)` {
+		t.Fatalf("final: %d %v", status, final)
+	}
+	ids := e.agent.Sessions()
+	if len(ids) != 1 || len(e.agent.PromptsOf(ids[0])) != 1 {
+		t.Fatalf("the result must continue the same turn: sessions %v", ids)
+	}
+
+	msgs = append(msgs, message(t, final), user("thanks"))
+	status, follow := e.chat(body())
+	if status != 200 || message(t, follow)["content"] != "echo: thanks" {
+		t.Fatalf("follow-up: %d %v", status, follow)
+	}
+	if len(e.agent.Sessions()) != 1 || len(e.agent.PromptsOf(ids[0])) != 2 {
+		t.Fatalf("follow-up did not reuse the session: %v", e.agent.Sessions())
+	}
+}
+
+const droidNotice = "Background task completed.\ntask_id: a793fa84\ntype: grunt\nreason: completed"
+
+func notice(text string) map[string]any { return map[string]any{"role": "system", "content": text} }
+
+// TestMidChatSystemNoticeWithToolResult is the shape Droid sends when a
+// background task ends while a tool call is waiting: the tool result and a
+// trailing system message arrive in one request. The result must settle the
+// waiting call, and the notice must still reach the model.
+func TestMidChatSystemNoticeWithToolResult(t *testing.T) {
+	e := newEnv(t, nil)
+	e.agent.OnPrompt(func(t *acptest.Turn) (sdk.StopReason, error) {
+		if !strings.Contains(t.Text(), "weather in") {
+			return sdk.StopReasonEndTurn, t.Say("echo: " + t.Text())
+		}
+		r, err := t.Call("get_weather", map[string]any{"city": "Paris"})
+		if err != nil {
+			return "", err
+		}
+		return sdk.StopReasonEndTurn, t.Say(fmt.Sprintf("result=%s error=%v", r.Text, r.IsError))
+	})
+	msgs := []any{
+		map[string]any{"role": "system", "content": "You are Droid."},
+		user("What is the weather in Paris?"),
+	}
+	body := func() map[string]any {
+		return map[string]any{"model": "mock-1", "tools": []any{weatherTool}, "messages": msgs}
+	}
+	status, first := e.chat(body())
+	if status != 200 || finish(t, first) != "tool_calls" {
+		t.Fatalf("%d %v", status, first)
+	}
+	id := as[string](t, toolCalls(t, first)[0]["id"])
+
+	msgs = append(msgs, message(t, first), toolResult(id, `{"temp_c":17}`), notice(droidNotice))
+	status, final := e.chat(body())
+	if status != 200 {
+		t.Fatalf("a request ending in a system message must be served: %d %v", status, final)
+	}
+	got := as[string](t, message(t, final)["content"])
+	if !strings.Contains(got, `result={"temp_c":17}`) || !strings.Contains(got, "error=false") {
+		t.Fatalf("the tool result must settle the waiting call: %q", got)
+	}
+	if !strings.Contains(got, "Background task completed") {
+		t.Fatalf("the notice never reached the model: %q", got)
+	}
+	ids := e.agent.Sessions()
+	if len(ids) != 1 {
+		t.Fatalf("sessions: %v", ids)
+	}
+	if n := len(e.agent.PromptsOf(ids[0])); n != 1 {
+		t.Fatalf("the turn must continue, not restart: %d prompts", n)
+	}
+
+	// Droid repeats the converted message in every later request; the
+	// conversation must still be found by its recorded prefix.
+	msgs = append(msgs, message(t, final), user("thanks"))
+	status, follow := e.chat(body())
+	if status != 200 || message(t, follow)["content"] != "echo: thanks" {
+		t.Fatalf("follow-up: %d %v", status, follow)
+	}
+	if len(e.agent.Sessions()) != 1 || e.app.Sessions.Len() != 1 || len(e.agent.PromptsOf(ids[0])) != 2 {
+		t.Fatalf("follow-up did not reuse the session: %v", e.agent.Sessions())
+	}
+	if p := promptText(e.agent.PromptsOf(ids[0])[1]); strings.Contains(p, "Background task") || strings.Contains(p, "Paris") {
+		t.Fatalf("history was re-sent: %q", p)
+	}
+}
+
+// TestMidChatSystemNoticeStartsTurn: a notice after a finished turn is new
+// input of its own.
+func TestMidChatSystemNoticeStartsTurn(t *testing.T) {
+	e := newEnv(t, nil)
+	msgs := []any{
+		map[string]any{"role": "system", "content": "You are Droid."},
+		user("hello"),
+	}
+	_, r1 := e.chat(map[string]any{"model": "mock-1", "messages": msgs})
+	msgs = append(msgs, message(t, r1), notice(droidNotice))
+	status, r2 := e.chat(map[string]any{"model": "mock-1", "messages": msgs})
+	if status != 200 {
+		t.Fatalf("%d %v", status, r2)
+	}
+	ids := e.agent.Sessions()
+	if len(ids) != 1 || len(e.agent.PromptsOf(ids[0])) != 2 || !strings.Contains(promptText(e.agent.PromptsOf(ids[0])[1]), "Background task completed") {
+		t.Fatalf("the notice must be a prompt of the same session: %v", ids)
+	}
+}

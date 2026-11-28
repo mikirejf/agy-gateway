@@ -65,14 +65,14 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, version stri
 		Logger:        log.With(slog.String("component", "bridge")),
 	})
 	a.Runtime = acp.New(acp.Options{
-		Start:         start,
-		WorkDir:       cfg.WorkDir,
-		StateDir:      StateDir(cfg),
-		MCPServerName: cfg.MCPServerName,
-		Version:       version,
-		Logger:        log.With(slog.String("component", "acp")),
-		OnUpdate:      func(n sdk.SessionNotification) { a.Sessions.Dispatch(n) },
-		OnRestart:     func(err error) { a.Sessions.RuntimeRestarted(err) },
+		Start:        start,
+		WorkDir:      cfg.WorkDir,
+		StateDir:     StateDir(cfg),
+		MCPServerFor: func(id string) string { return a.Sessions.MCPServerName(id) },
+		Version:      version,
+		Logger:       log.With(slog.String("component", "acp")),
+		OnUpdate:     func(n sdk.SessionNotification) { a.Sessions.Dispatch(n) },
+		OnRestart:    func(err error) { a.Sessions.RuntimeRestarted(err) },
 	})
 	a.Sessions = session.NewManager(ctx, session.Options{
 		Runtime:       a.Runtime,

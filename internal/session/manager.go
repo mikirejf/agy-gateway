@@ -250,7 +250,7 @@ func (m *Manager) Handle(ctx context.Context, rq *Request, em Emitter) (*Outcome
 	if s != nil {
 		if err := m.prepare(ctx, s, rq); err != nil {
 			m.log.Warn("cannot reuse session; starting a new one", logSession(s.id), slog.Any("err", err))
-			m.release(s, nil)
+			m.release(s, nil, nil)
 			m.close(s, "reuse failed")
 			s = nil
 		}
@@ -278,13 +278,13 @@ func (m *Manager) Handle(ctx context.Context, rq *Request, em Emitter) (*Outcome
 		}
 	}
 	if p != nil {
-		m.release(s, nil)
+		m.release(s, nil, nil)
 		if !p.keep {
 			m.close(s, "request failed: "+p.Err.Message)
 		}
 		return nil, p
 	}
-	m.release(s, append(fps, fingerprint(assistantMessage(out))))
+	m.release(s, append(fps, fingerprint(assistantMessage(out))), out.ToolCalls)
 	return out, nil
 }
 
@@ -299,7 +299,7 @@ func (m *Manager) prepare(ctx context.Context, s *Session, rq *Request) error {
 			return err
 		}
 		if _, err := conn.ResumeSession(ctx, sdk.ResumeSessionRequest{
-			SessionId: sdk.SessionId(s.id), Cwd: s.workDir, McpServers: m.mcpServers(s.tenant),
+			SessionId: sdk.SessionId(s.id), Cwd: s.workDir, McpServers: m.mcpServers(s),
 		}); err != nil {
 			return fmt.Errorf("session/resume: %w", err)
 		}
@@ -377,29 +377,78 @@ func (m *Manager) acquire(rq *Request, fps []string) (s *Session, start int, oer
 	}
 	if s != nil {
 		s.busy = true
+		rq.Messages = adoptCallIDs(rq.Messages, len(s.history)-1, s.lastCalls)
 		return s, len(s.history), nil
 	}
 	return nil, 0, nil
 }
 
-// release ends the request's hold on a session and records its history.
-func (m *Manager) release(s *Session, history []string) {
+// adoptCallIDs gives the tool calls of the echoed assistant message at index
+// at the ids the gateway issued for them, and rewrites the results that
+// follow to match. The prefix match already showed that message is the
+// session's last response (same calls, same order), so ids pair by position.
+func adoptCallIDs(msgs []openai.Message, at int, issued []string) []openai.Message {
+	if len(issued) == 0 || at < 0 || at >= len(msgs) || len(msgs[at].ToolCalls) != len(issued) {
+		return msgs
+	}
+	ids := map[string]string{}
+	for i, tc := range msgs[at].ToolCalls {
+		if tc.ID != issued[i] {
+			ids[tc.ID] = issued[i]
+		}
+	}
+	if len(ids) == 0 {
+		return msgs
+	}
+	out := slices.Clone(msgs)
+	calls := slices.Clone(out[at].ToolCalls)
+	for i := range calls {
+		calls[i].ID = issued[i]
+	}
+	out[at].ToolCalls = calls
+	for i := at + 1; i < len(out); i++ {
+		if id, ok := ids[out[i].ToolCallID]; ok && out[i].Role == "tool" {
+			out[i].ToolCallID = id
+		}
+	}
+	return out
+}
+
+// release ends the request's hold on a session and records its history
+// and the calls of the response that ends it.
+func (m *Manager) release(s *Session, history []string, calls []*bridge.Call) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	s.busy = false
 	s.lastUsed = time.Now()
 	if history != nil {
 		s.history = history
+		s.lastCalls = s.lastCalls[:0]
+		for _, c := range calls {
+			s.lastCalls = append(s.lastCalls, c.ID)
+		}
 	}
 }
 
-func (m *Manager) mcpServers(t *bridge.Tenant) []sdk.McpServer {
+// MCPServerName returns the MCP server name registered for a runtime
+// session, or "" if the session has none.
+func (m *Manager) MCPServerName(sessionID string) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if s := m.sessions[sessionID]; s != nil {
+		return s.mcpName
+	}
+	return ""
+}
+
+func (m *Manager) mcpServers(s *Session) []sdk.McpServer {
+	t := s.tenant
 	if t == nil {
 		return []sdk.McpServer{}
 	}
 	return []sdk.McpServer{{Http: &sdk.McpServerHttpInline{
 		Type:    "http",
-		Name:    m.opt.MCPServerName,
+		Name:    s.mcpName,
 		Url:     m.opt.BridgeURL() + "/mcp/" + t.ID,
 		Headers: []sdk.HttpHeader{{Name: "Authorization", Value: "Bearer " + t.Secret}},
 	}}}
@@ -425,8 +474,11 @@ func (m *Manager) create(ctx context.Context, rq *Request) (*Session, *openai.Er
 	}
 	if len(rq.Tools) > 0 {
 		s.tenant = m.opt.Bridge.Register(rq.Tools, s)
+		// The runtime shares MCP servers across its sessions, so each
+		// session's server gets its own name and approvals can tell them apart.
+		s.mcpName = m.opt.MCPServerName + "-" + s.tenant.ID[:8]
 	}
-	req := sdk.NewSessionRequest{Cwd: dir, McpServers: m.mcpServers(s.tenant)}
+	req := sdk.NewSessionRequest{Cwd: dir, McpServers: m.mcpServers(s)}
 	if sys := systemText(rq.Messages); sys != "" {
 		req.Meta = map[string]any{"antigravity": map[string]any{"systemPrompt": map[string]any{"append": sys}}}
 	}
@@ -622,29 +674,42 @@ func (s *Session) emit(c *bridge.Call) {
 }
 
 // resolve hands tool results to the calls waiting in the bridge. It returns
-// the input that is not a result for a waiting call.
+// the input that is not a result for a waiting call. User text that follows
+// the results (Droid appends one when a background task ends) is not
+// returned: a running turn takes no new prompt, so it joins the last result.
 func (s *Session) resolve(input []openai.Message) ([]openai.Message, *openai.Error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var rest []openai.Message
-	for _, msg := range input {
+	var results, rest []openai.Message
+	lastResult := -1
+	for i, msg := range input {
 		if msg.Role == "tool" && s.answered[msg.ToolCallID] {
 			return nil, openai.InvalidRequest("messages", "the result for tool call %q was already submitted", msg.ToolCallID)
 		}
 		if msg.Role == "tool" && s.emitted[msg.ToolCallID] != nil {
+			results = append(results, msg)
+			lastResult = i
 			continue
 		}
 		rest = append(rest, msg)
 	}
+	if len(results) > 0 && len(rest) == len(input)-lastResult-1 {
+		if note, ok := userNote(rest); ok {
+			last := &results[len(results)-1]
+			last.Content = openai.TextContent(last.Content.Text() + "\n\n[message from the client]: " + note)
+			rest = nil
+		}
+	}
 	if len(rest) > 0 {
 		return rest, nil
 	}
-	for _, msg := range input {
+	for _, msg := range results {
 		c := s.emitted[msg.ToolCallID]
 		delete(s.emitted, c.ID)
 		s.answered[c.ID] = true
 		c.Resolve(bridge.Result{Content: msg.Content.Text()})
 	}
+
 	// OpenAI clients answer every call of a response; any call left without
 	// a result is reported to the model as an error so the turn can go on.
 	for id, c := range s.emitted {
@@ -653,6 +718,25 @@ func (s *Session) resolve(input []openai.Message) ([]openai.Message, *openai.Err
 		c.Resolve(bridge.Result{Content: "The client returned no result for this tool call.", IsError: true})
 	}
 	return nil, nil
+}
+
+// userNote joins the text of user messages that carry only text.
+func userNote(msgs []openai.Message) (string, bool) {
+	var parts []string
+	for _, m := range msgs {
+		if m.Role != "user" {
+			return "", false
+		}
+		for _, p := range m.Content.Parts {
+			if p.Type != "text" {
+				return "", false
+			}
+		}
+		if t := strings.TrimSpace(m.Content.Text()); t != "" {
+			parts = append(parts, t)
+		}
+	}
+	return strings.Join(parts, "\n\n"), len(parts) > 0
 }
 
 // abandon settles waiting calls when their turn is being canceled.
