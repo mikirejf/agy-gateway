@@ -21,6 +21,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	sdk "github.com/coder/acp-go-sdk"
 
@@ -1963,6 +1964,109 @@ func TestToolResultImagesWithOtherInput(t *testing.T) {
 				t.Fatalf("tool result: %+v", r)
 			}
 		})
+	}
+}
+
+// runtimeKeeps is how much of one user message agy 1.5.18 reads; the gateway
+// keeps each prompt's text under this.
+const (
+	runtimeKeeps = 191_500
+	promptCap    = 188_000
+)
+
+func textSize(blocks []sdk.ContentBlock) int {
+	n := 0
+	for _, b := range blocks {
+		if b.Text != nil {
+			n += len(b.Text.Text)
+		}
+	}
+	return n
+}
+
+// TestReplayLeavesRoomForNewInput: the runtime cuts a message at its end,
+// where the new input is, so a replay must leave room for it.
+func TestReplayLeavesRoomForNewInput(t *testing.T) {
+	e := newEnv(t, nil)
+	e.agent.OnPrompt(func(t *acptest.Turn) (sdk.StopReason, error) { return sdk.StopReasonEndTurn, t.Say("ok") })
+	filler := strings.Repeat("0123456789abcde\n", 17*64)
+	msgs := []any{user("first")}
+	for range 9 {
+		msgs = append(msgs, map[string]any{"role": "assistant", "content": "ok"}, user(filler))
+	}
+	input := strings.Repeat("x", 40*1024) + "\nQUESTION-AT-THE-END"
+	msgs = append(msgs, map[string]any{"role": "assistant", "content": "ok"}, user(input))
+	status, reply := e.chat(map[string]any{"model": "mock-1-low", "messages": msgs})
+	if status != 200 {
+		t.Fatalf("%d %v", status, reply)
+	}
+	blocks := e.agent.PromptsOf(e.agent.Sessions()[0])[0]
+	p := promptText(blocks)
+	if i := strings.Index(p, "QUESTION-AT-THE-END"); i < 0 || i > runtimeKeeps {
+		t.Fatalf("the user's question starts at byte %d of a %d-byte prompt; the runtime keeps only the first %d bytes", i, len(p), runtimeKeeps)
+	}
+	if !strings.Contains(p, input) || !strings.Contains(p, "<conversation>") || !strings.Contains(p, "earlier messages omitted]") {
+		t.Fatalf("the whole input and a trimmed replay were expected: %d bytes", len(p))
+	}
+	if n := textSize(blocks); n > promptCap {
+		t.Fatalf("prompt text is %d bytes, over %d", n, promptCap)
+	}
+}
+
+// TestHugeInputIsCutInTheMiddle: a tool result far over the runtime's cut
+// keeps its start and its end, and the user's question after it survives.
+func TestHugeInputIsCutInTheMiddle(t *testing.T) {
+	for name, jsonObject := range map[string]bool{"text": false, "json_object": true} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t, nil)
+			e.agent.OnPrompt(func(t *acptest.Turn) (sdk.StopReason, error) { return sdk.StopReasonEndTurn, t.Say("{}") })
+			result := "START-" + strings.Repeat("é€", 100_000) + "-END" // 500 KB, no cut falls between characters by luck
+			msgs := []any{
+				user("go"),
+				map[string]any{"role": "assistant", "tool_calls": []any{map[string]any{"id": "call_1", "type": "function", "function": map[string]any{"name": "get_weather", "arguments": "{}"}}}},
+				toolResult("call_1", result),
+				user("QUESTION-AT-THE-END"),
+			}
+			body := map[string]any{"model": "mock-1", "tools": []any{weatherTool}, "messages": msgs}
+			if jsonObject {
+				body["response_format"] = map[string]any{"type": "json_object"}
+			}
+			if status, reply := e.chat(body); status != 200 {
+				t.Fatalf("%d %v", status, reply)
+			}
+			blocks := e.agent.PromptsOf(e.agent.Sessions()[0])[0]
+			p := promptText(blocks)
+			for _, want := range []string{"START-", "-END", "QUESTION-AT-THE-END", "[the gateway cut ", "bytes here: the runtime reads at most 188000 bytes per message]", "[2 earlier messages omitted]"} {
+				if !strings.Contains(p, want) {
+					t.Fatalf("the prompt lacks %q", want)
+				}
+			}
+			if n := textSize(blocks); n > promptCap {
+				t.Fatalf("prompt text is %d bytes, over %d", n, promptCap)
+			}
+			if !utf8.ValidString(p) {
+				t.Fatal("a cut split a character")
+			}
+			if jsonObject != strings.Contains(p, "Reply with exactly one JSON object") {
+				t.Fatalf("the JSON instruction must survive the cut exactly when asked for (json_object %v)", jsonObject)
+			}
+		})
+	}
+}
+
+// TestHugeFirstMessageSendsNoReplay: a fresh conversation has nothing to
+// replay, and its one huge message still fits.
+func TestHugeFirstMessageSendsNoReplay(t *testing.T) {
+	e := newEnv(t, nil)
+	e.agent.OnPrompt(func(t *acptest.Turn) (sdk.StopReason, error) { return sdk.StopReasonEndTurn, t.Say("ok") })
+	input := strings.Repeat("0123456789", 30_000) + "\nQUESTION-AT-THE-END"
+	if status, reply := e.chat(map[string]any{"model": "mock-1", "messages": []any{user(input)}}); status != 200 {
+		t.Fatalf("%d %v", status, reply)
+	}
+	blocks := e.agent.PromptsOf(e.agent.Sessions()[0])[0]
+	p := promptText(blocks)
+	if strings.Contains(p, "<conversation>") || !strings.HasPrefix(p, "0123456789") || !strings.HasSuffix(p, "QUESTION-AT-THE-END") || textSize(blocks) > promptCap {
+		t.Fatalf("a %d-byte prompt: replay %v, cap %d", len(p), strings.Contains(p, "<conversation>"), promptCap)
 	}
 }
 

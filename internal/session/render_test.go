@@ -3,6 +3,9 @@ package session
 import (
 	"strings"
 	"testing"
+	"unicode/utf8"
+
+	sdk "github.com/coder/acp-go-sdk"
 
 	"github.com/sujoshua/agy-gateway/internal/openai"
 )
@@ -72,6 +75,76 @@ func TestTranscriptBudget(t *testing.T) {
 	short := transcript(msgs, 150)
 	if !strings.HasPrefix(short, "[1 earlier messages omitted]") || !strings.HasSuffix(short, "[user]: newest") || strings.Contains(short, "old") {
 		t.Fatalf("budgeted transcript:\n%s", short)
+	}
+}
+
+func blockTexts(blocks []sdk.ContentBlock) []string {
+	var out []string
+	for _, b := range blocks {
+		if b.Text != nil {
+			out = append(out, b.Text.Text)
+		}
+	}
+	return out
+}
+
+func TestFitTextCutsTheLargestBlock(t *testing.T) {
+	big := "START-" + strings.Repeat("é", 150_000) + "-END"
+	blocks := []sdk.ContentBlock{
+		sdk.TextBlock(big),
+		sdk.ImageBlock(strings.Repeat("A", 400_000), "image/png"),
+		sdk.TextBlock(retryNote),
+		sdk.TextBlock(jsonInstruction),
+		sdk.TextBlock("QUESTION"),
+	}
+	got := fitText(blocks, maxPromptBytes-5000)
+	if n := textBytes(got); n > maxPromptBytes-5000 {
+		t.Fatalf("text is %d bytes, over the limit", n)
+	}
+	if len(got) != len(blocks) || got[1].Image == nil || len(got[1].Image.Data) != 400_000 {
+		t.Fatalf("image data must pass through unchanged: %+v", got)
+	}
+	texts := blockTexts(got)
+	if texts[1] != retryNote || texts[2] != jsonInstruction || texts[3] != "QUESTION" {
+		t.Fatalf("small blocks must stay whole: %q", texts[1:])
+	}
+	cut := texts[0]
+	if !strings.HasPrefix(cut, "START-") || !strings.HasSuffix(cut, "-END") || !strings.Contains(cut, "[the gateway cut ") || !strings.Contains(cut, "the runtime reads at most 188000 bytes per message]") {
+		t.Fatalf("the cut block lost its start, its end or the marker: %q ... %q", cut[:40], cut[len(cut)-40:])
+	}
+	if !utf8.ValidString(cut) {
+		t.Fatal("a cut split a character")
+	}
+	if untouched := fitText(blocks, textBytes(blocks)); textBytes(untouched) != textBytes(blocks) {
+		t.Fatal("text under the limit was cut")
+	}
+}
+
+func TestFitTextCutsRepeatedlyWhenOneBlockIsNotEnough(t *testing.T) {
+	var blocks []sdk.ContentBlock
+	for range 6 {
+		blocks = append(blocks, sdk.TextBlock(strings.Repeat("x", 100)))
+	}
+	got := fitText(blocks, 150)
+	if n := textBytes(got); n > 150 {
+		t.Fatalf("text is %d bytes, over the limit", n)
+	}
+}
+
+func TestCutMiddleKeepsRunesWhole(t *testing.T) {
+	marker := func(int) string { return "[cut]" }
+	s := strings.Repeat("a", 7) + strings.Repeat("ž€😀", 20) + strings.Repeat("b", 7)
+	for limit := 0; limit <= len(s); limit++ {
+		got := cutMiddle(s, limit, marker)
+		if !utf8.ValidString(got) {
+			t.Fatalf("limit %d: invalid UTF-8 in %q", limit, got)
+		}
+		if limit >= len(marker(0))+2 && len(got) > limit {
+			t.Fatalf("limit %d: result has %d bytes", limit, len(got))
+		}
+		if limit < len(s) && len(got) >= len(s) {
+			t.Fatalf("limit %d: result is not shorter", limit)
+		}
 	}
 }
 

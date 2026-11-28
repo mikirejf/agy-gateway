@@ -63,7 +63,7 @@ client ──HTTP──▶ server ──▶ session.Manager ──ACP (stdio)─
 - **归属方。** 归属方是 API key 的哈希，如果请求带了 OpenAI `user` 字段，也一并计入。一个归属方永远匹配不到另一个归属方的会话。
 - **没有匹配。** 如果没有匹配的会话，例如 runtime 崩溃、会话被淘汰或客户端修改了历史，就新建一个 runtime 会话，并把之前的历史重放一次（见下文）。
 
-**历史重放。** 新的 runtime 会话对之前的对话一无所知，所以网关把之前的消息转成纯文本（`[user]: …`、`[assistant called tool …]`、`[result of tool …]: …`），包在 `<conversation>…</conversation>` 里，放在本次新输入前面，作为第一条 prompt 发出。它从最新的消息往前保留，总量不超过 `AGY_GW_REPLAY_BUDGET` 字节，更早的消息用 `[N earlier messages omitted]` 代替。这不是原样还原：图片变成 `[image]` 占位，历史中的工具调用变成文字描述。重放之后的新工具调用仍然走原生 MCP 桥。
+**历史重放。** 新的 runtime 会话对之前的对话一无所知，所以网关把之前的消息转成纯文本（`[user]: …`、`[assistant called tool …]`、`[result of tool …]: …`），包在 `<conversation>…</conversation>` 里，放在本次新输入前面，作为第一条 prompt 发出。它从最新的消息往前保留，总量不超过 `AGY_GW_REPLAY_BUDGET` 字节，更早的消息用 `[N earlier messages omitted]` 代替。runtime 对单条消息只读取约 191,500 字节，所以一条 prompt 的文本（含重放）不会超过 188,000 字节：重放只用新输入剩下的空间；新输入自己就超限时，会从最大的文本块中间删去一段。这不是原样还原：图片变成 `[image]` 占位，历史中的工具调用变成文字描述。重放之后的新工具调用仍然走原生 MCP 桥。
 
 ### 工具调用
 
@@ -215,7 +215,7 @@ docker build -t agy-gateway .
 | `AGY_GW_TOOL_RESULT_TIMEOUT` | `170s` | 工具调用等待结果的时长。要小于 runtime 的 180 秒 MCP 上限。 |
 | `AGY_GW_REQUEST_TIMEOUT` | `15m` | 单个请求的时长上限。 |
 | `AGY_GW_TOOL_BATCH_WINDOW` | `250ms` | 收到第一个工具调用后，再等多久收集更多调用才返回。 |
-| `AGY_GW_REPLAY_BUDGET` | `163840` | 重放到新会话中的历史字节数上限。 |
+| `AGY_GW_REPLAY_BUDGET` | `163840` | 重放到新会话中的历史字节数上限。重放还会进一步缩小，使整条 prompt 的文本不超过 188,000 字节。 |
 | `AGY_GW_HARNESS_PATH` | 空 | 使用指定的 `localharness_external`，而不是 runtime 旁边的那个。 |
 | `AGY_GW_HARNESS_PATCH_CMD` | 空（关闭） | 启动前给 harness 副本打补丁，见 [可选：更大的上下文窗口](#可选更大的上下文窗口)。 |
 | `AGY_GW_HARNESS_CACHE_DIR` | `$AGY_GW_RUNTIME_HOME/.cache/agy-gateway/harness` | 补丁副本的缓存目录。 |

@@ -643,24 +643,34 @@ func (m *Manager) serve(ctx context.Context, s *Session, rq *Request, start int,
 		return nil, &Partial{Err: err, keep: true}
 	}
 
-	var blocks []sdk.ContentBlock
-	if fresh && start > 0 {
-		prior := rq.Messages[:start]
-		if text := transcript(prior, m.opt.ReplayBudget); text != "" {
-			blocks = append(blocks, sdk.TextBlock("The conversation so far, replayed by the gateway because the previous runtime session is gone:\n<conversation>\n"+
-				text+"\n</conversation>\nContinue the conversation from here. New input follows."))
-		}
-	}
-	blocks = append(blocks, promptBlocks(input, names)...)
+	blocks := promptBlocks(input, names)
 	if retry {
 		m.log.Info("the client retried an empty reply; continuing the session", logSession(s.id))
 		blocks = append(blocks, sdk.TextBlock(retryNote))
 	}
-	if len(blocks) == 0 {
+	// The runtime cuts a message at its end, where the new input is, so the
+	// replay gets what the input leaves and the input is cut only when it
+	// alone is too big. The room reserves the note that omits older messages.
+	var replay string
+	if fresh && start > 0 {
+		wrapper := len(replayHead) + len(replayTail) + len(omittedNote(start)) + 1
+		room := maxPromptBytes - textBytes(blocks) - wrapper
+		if rq.JSONObject {
+			room -= len(jsonInstruction)
+		}
+		if text := transcript(rq.Messages[:start], min(m.opt.ReplayBudget, room)); text != "" {
+			replay = replayHead + text + replayTail
+		}
+	}
+	if len(blocks) == 0 && replay == "" {
 		return nil, &Partial{Err: openai.InvalidRequest("messages", "the request contains no new input for the model"), keep: true}
 	}
 	if rq.JSONObject {
 		blocks = append(blocks, sdk.TextBlock(jsonInstruction))
+	}
+	blocks = fitText(blocks, maxPromptBytes-len(replay))
+	if replay != "" {
+		blocks = append([]sdk.ContentBlock{sdk.TextBlock(replay)}, blocks...)
 	}
 	s.markAnswered(input)
 	s.startTurn(m.ctx, blocks)

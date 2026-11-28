@@ -93,7 +93,11 @@ conversation, so the gateway renders the earlier messages as plain text
 (`[user]: …`, `[assistant called tool …]`, `[result of tool …]: …`) and sends
 them, inside `<conversation>…</conversation>`, ahead of the new input in the
 first prompt. It keeps the newest messages within `AGY_GW_REPLAY_BUDGET`
-bytes and replaces older ones with `[N earlier messages omitted]`. This is not
+bytes and replaces older ones with `[N earlier messages omitted]`. The runtime
+reads only about 191,500 bytes of one message, so the text of a prompt, replay
+included, never exceeds 188,000 bytes: the replay gets what the new input
+leaves, and an input that is over the limit by itself loses the middle of its
+largest text block. This is not
 an exact reproduction: images become `[image]` placeholders, and past tool
 calls become text. New tool calls after the replay still go through the
 native MCP bridge.
@@ -342,7 +346,7 @@ them all with their defaults.
 | `AGY_GW_TOOL_RESULT_TIMEOUT` | `170s` | How long a tool call waits for its result. Keep it below the runtime's 180 s MCP limit. |
 | `AGY_GW_REQUEST_TIMEOUT` | `15m` | Upper bound for one request. |
 | `AGY_GW_TOOL_BATCH_WINDOW` | `250ms` | How long to wait after the first tool call for more calls before answering. |
-| `AGY_GW_REPLAY_BUDGET` | `163840` | Bytes of transcript replayed into a replacement session. |
+| `AGY_GW_REPLAY_BUDGET` | `163840` | Bytes of transcript replayed into a replacement session. The replay shrinks further so the whole prompt stays under 188,000 bytes. |
 | `AGY_GW_HARNESS_PATH` | empty | Use this `localharness_external` instead of the one next to the runtime. |
 | `AGY_GW_HARNESS_PATCH_CMD` | empty (off) | Patch a copy of the harness before starting; see [Optional: larger context window](#optional-larger-context-window). |
 | `AGY_GW_HARNESS_CACHE_DIR` | `$AGY_GW_RUNTIME_HOME/.cache/agy-gateway/harness` | Where patched copies are kept. |

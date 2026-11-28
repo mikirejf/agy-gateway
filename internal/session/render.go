@@ -6,8 +6,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	sdk "github.com/coder/acp-go-sdk"
 
@@ -133,10 +135,13 @@ func transcript(msgs []openai.Message, budget int) string {
 	}
 	out := lines[keep:]
 	if keep > 0 {
-		out = append([]string{fmt.Sprintf("[%d earlier messages omitted]", keep)}, out...)
+		out = append([]string{omittedNote(keep)}, out...)
 	}
 	return strings.Join(out, "\n")
 }
+
+// omittedNote is the first line of a transcript that left out keep messages.
+func omittedNote(n int) string { return fmt.Sprintf("[%d earlier messages omitted]", n) }
 
 func renderLine(m openai.Message, names map[string]string) string {
 	text := strings.TrimSpace(m.Content.Text())
@@ -196,6 +201,77 @@ func promptBlocks(msgs []openai.Message, names map[string]string) []sdk.ContentB
 		}
 	}
 	return blocks
+}
+
+// maxPromptBytes caps the text of one prompt, all its text blocks together.
+// agy 1.5.18 keeps about 191,500 bytes of one user message and replaces the
+// rest with "<truncated N bytes>", so whatever comes last is what gets lost.
+// Image data does not count.
+const maxPromptBytes = 188_000
+
+// The text around a replayed transcript.
+const (
+	replayHead = "The conversation so far, replayed by the gateway because the previous runtime session is gone:\n<conversation>\n"
+	replayTail = "\n</conversation>\nContinue the conversation from here. New input follows."
+)
+
+func textBytes(blocks []sdk.ContentBlock) int {
+	n := 0
+	for _, b := range blocks {
+		if b.Text != nil {
+			n += len(b.Text.Text)
+		}
+	}
+	return n
+}
+
+// fitText cuts the middle out of the largest text block, again and again,
+// until the text of blocks is at most limit bytes. Blocks that are not cut,
+// such as the user's trailing question, stay whole.
+func fitText(blocks []sdk.ContentBlock, limit int) []sdk.ContentBlock {
+	blocks = slices.Clone(blocks)
+	for {
+		total, big := 0, -1
+		for i, b := range blocks {
+			if b.Text == nil {
+				continue
+			}
+			total += len(b.Text.Text)
+			if big < 0 || len(b.Text.Text) > len(blocks[big].Text.Text) {
+				big = i
+			}
+		}
+		if total <= limit {
+			return blocks
+		}
+		text := blocks[big].Text.Text
+		blocks[big] = sdk.TextBlock(cutMiddle(text, len(text)-(total-limit), func(n int) string {
+			return fmt.Sprintf("\n[the gateway cut %d bytes here: the runtime reads at most %d bytes per message]\n", n, maxPromptBytes)
+		}))
+	}
+}
+
+// cutMiddle shortens s to at most limit bytes by replacing its middle with
+// marker(n), where n is the number of bytes removed. The cut falls on rune
+// boundaries. The result is always shorter than s; when limit leaves no room
+// for the marker, the middle is removed without one.
+func cutMiddle(s string, limit int, marker func(n int) string) string {
+	if len(s) <= limit {
+		return s
+	}
+	keep := max(0, limit-len(marker(len(s)))) // the marker is longest for the biggest n
+	head := keep / 2
+	for head > 0 && !utf8.RuneStart(s[head]) {
+		head--
+	}
+	tail := len(s) - (keep - keep/2)
+	for tail < len(s) && !utf8.RuneStart(s[tail]) {
+		tail++
+	}
+	if out := s[:head] + marker(tail-head) + s[tail:]; len(out) < len(s) {
+		return out
+	}
+	return s[:head] + s[tail:]
 }
 
 // parseDataURL splits a base64 data: URL; validation already checked it.

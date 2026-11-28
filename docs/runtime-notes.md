@@ -111,6 +111,10 @@ session `list`/`resume`/`additionalDirectories`, `auth.logout`,
 - Without it, a 135K-token user message is cut. The model then loses the
   question and may spend many internal steps: one such turn reported 818K
   prompt tokens.
+- agy 1.5.18 keeps about 191,500 bytes of one user message and replaces the
+  rest with `<truncated N bytes>`, whatever the context window. The gateway
+  keeps the text of each prompt under 188,000 bytes, cutting the middle of
+  the largest text block when needed.
 
 ## Built-in system prompt
 
