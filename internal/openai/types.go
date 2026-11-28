@@ -86,6 +86,11 @@ type Message struct {
 	// ReasoningContent carries runtime thoughts on responses. It is accepted
 	// and ignored on requests.
 	ReasoningContent string `json:"reasoning_content,omitempty"`
+	// Notice marks a message the client wrote rather than the user: a system
+	// or developer message sent after the conversation began, which Validate
+	// turned into a user message, or a user message made only of
+	// <system-reminder> blocks. It is not part of the wire format.
+	Notice bool `json:"-"`
 }
 
 // ToolCall is an assistant function call. Index is set only in stream deltas.

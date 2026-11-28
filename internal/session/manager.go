@@ -632,7 +632,7 @@ func (m *Manager) serve(ctx context.Context, s *Session, rq *Request, start int,
 		}
 		// Input other than results for the waiting calls cannot be added to
 		// a running turn: cancel it and send everything as a new prompt.
-		s.abandon("the client sent new input instead of tool results")
+		s.abandon("The user sent a new message, so this call was stopped. If the client has its result, it is in that message; do not run the tool again unless the user asks.")
 		m.opt.Runtime.Cancel(ctx, s.id)
 		select {
 		case <-t.done:
@@ -777,8 +777,9 @@ func (s *Session) emit(c *bridge.Call) {
 // the input that is not a result for a waiting call. Two kinds of user
 // message after the results are not returned, because a running turn takes no
 // new prompt: Droid's messages carrying the results' images join their
-// results, and user text (Droid appends one when a background task ends)
-// joins the last result.
+// results, and its notices (a background task ending, a system reminder) join
+// the last result. Text the user typed is returned: the model must read it as a
+// prompt, not as tool output.
 func (s *Session) resolve(input []openai.Message) ([]openai.Message, *openai.Error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -798,7 +799,7 @@ func (s *Session) resolve(input []openai.Message) ([]openai.Message, *openai.Err
 	var images [][]bridge.Image // by result
 	if n := len(results); n > 0 && n == lastResult+1 {
 		found, after := toolImages(rest)
-		note, isNote := userNote(after)
+		note, isNote := noticeText(after)
 		if len(after) == 0 || isNote {
 			images = s.matchImages(results, found)
 			rest = nil
@@ -892,11 +893,12 @@ func toolImageMessage(m openai.Message) ([]bridge.Image, bool) {
 	return imgs, true
 }
 
-// userNote joins the text of user messages that carry only text.
-func userNote(msgs []openai.Message) (string, bool) {
+// noticeText joins the text of messages that are all text-only client
+// notices.
+func noticeText(msgs []openai.Message) (string, bool) {
 	var parts []string
 	for _, m := range msgs {
-		if m.Role != "user" {
+		if m.Role != "user" || !m.Notice {
 			return "", false
 		}
 		for _, p := range m.Content.Parts {

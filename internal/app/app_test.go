@@ -1233,6 +1233,16 @@ func notice(text string) map[string]any { return map[string]any{"role": "system"
 // trailing system message arrive in one request. The result must settle the
 // waiting call, and the notice must still reach the model.
 func TestMidChatSystemNoticeWithToolResult(t *testing.T) {
+	t.Run("background task", func(t *testing.T) {
+		testNoticeWithToolResult(t, notice(droidNotice), "Background task completed")
+	})
+	t.Run("system reminder", func(t *testing.T) {
+		// Droid sends its reminders as user messages.
+		testNoticeWithToolResult(t, user("<system-reminder>TodoWrite has not been called.</system-reminder>"), "TodoWrite has not been called")
+	})
+}
+
+func testNoticeWithToolResult(t *testing.T, note map[string]any, noteText string) {
 	e := newEnv(t, nil)
 	e.agent.OnPrompt(func(t *acptest.Turn) (sdk.StopReason, error) {
 		if !strings.Contains(t.Text(), "weather in") {
@@ -1257,16 +1267,16 @@ func TestMidChatSystemNoticeWithToolResult(t *testing.T) {
 	}
 	id := as[string](t, toolCalls(t, first)[0]["id"])
 
-	msgs = append(msgs, message(t, first), toolResult(id, `{"temp_c":17}`), notice(droidNotice))
+	msgs = append(msgs, message(t, first), toolResult(id, `{"temp_c":17}`), note)
 	status, final := e.chat(body())
 	if status != 200 {
-		t.Fatalf("a request ending in a system message must be served: %d %v", status, final)
+		t.Fatalf("a request ending in a notice must be served: %d %v", status, final)
 	}
 	got := as[string](t, message(t, final)["content"])
 	if !strings.Contains(got, `result={"temp_c":17}`) || !strings.Contains(got, "error=false") {
 		t.Fatalf("the tool result must settle the waiting call: %q", got)
 	}
-	if !strings.Contains(got, "Background task completed") {
+	if !strings.Contains(got, noteText) {
 		t.Fatalf("the notice never reached the model: %q", got)
 	}
 	ids := e.agent.Sessions()
@@ -1287,8 +1297,70 @@ func TestMidChatSystemNoticeWithToolResult(t *testing.T) {
 	if len(e.agent.Sessions()) != 1 || e.app.Sessions.Len() != 1 || len(e.agent.PromptsOf(ids[0])) != 2 {
 		t.Fatalf("follow-up did not reuse the session: %v", e.agent.Sessions())
 	}
-	if p := promptText(e.agent.PromptsOf(ids[0])[1]); strings.Contains(p, "Background task") || strings.Contains(p, "Paris") {
+	if p := promptText(e.agent.PromptsOf(ids[0])[1]); strings.Contains(p, noteText) || strings.Contains(p, "Paris") {
 		t.Fatalf("history was re-sent: %q", p)
+	}
+}
+
+// TestUserTextAfterToolResultIsItsOwnPrompt: a message the user typed while
+// tools ran must reach the model as a prompt, not as part of a tool result,
+// and the model must still get the results.
+func TestUserTextAfterToolResultIsItsOwnPrompt(t *testing.T) {
+	for name, after := range map[string][]any{
+		"user text":                {user("Change of plan: reply exactly PINEAPPLE.")},
+		"notice, then user text":   {notice(droidNotice), user("Change of plan: reply exactly PINEAPPLE.")},
+		"user text, then a notice": {user("Change of plan: reply exactly PINEAPPLE."), notice(droidNotice)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newEnv(t, nil)
+			results := make(chan acptest.ToolResult, 1)
+			e.agent.OnPrompt(func(t *acptest.Turn) (sdk.StopReason, error) {
+				if strings.Contains(t.Text(), "PINEAPPLE") {
+					return sdk.StopReasonEndTurn, t.Say("echo: " + t.Text())
+				}
+				r, err := t.Call("get_weather", map[string]any{"city": "Paris"})
+				if err != nil {
+					r = acptest.ToolResult{Text: err.Error(), IsError: true}
+				}
+				results <- r
+				<-t.Ctx.Done()
+				return sdk.StopReasonCancelled, nil
+			})
+			body := func(msgs []any) map[string]any {
+				return map[string]any{"model": "mock-1", "tools": []any{weatherTool}, "messages": msgs}
+			}
+			msgs := []any{user("What is the weather in Paris?")}
+			status, first := e.chat(body(msgs))
+			if status != 200 || len(toolCalls(t, first)) != 1 {
+				t.Fatalf("%d %v", status, first)
+			}
+			id := as[string](t, toolCalls(t, first)[0]["id"])
+			msgs = append(msgs, message(t, first), toolResult(id, `{"temp_c":17}`))
+			msgs = append(msgs, after...)
+			status, final := e.chat(body(msgs))
+			if status != 200 {
+				t.Fatalf("%d %v", status, final)
+			}
+			if r := <-results; !r.IsError {
+				t.Fatalf("the waiting call must be stopped: %+v", r)
+			}
+			prompts := e.agent.PromptsOf(e.agent.Sessions()[0])
+			if len(prompts) != 2 {
+				t.Fatalf("the user's message must start a new prompt; prompts: %d", len(prompts))
+			}
+			last := promptText(prompts[1])
+			for _, want := range []string{`{"temp_c":17}`, "PINEAPPLE"} {
+				if !strings.Contains(last, want) {
+					t.Fatalf("the new prompt lacks %q: %q", want, last)
+				}
+			}
+			if strings.Contains(last, "[message from the client]") {
+				t.Fatalf("the user's text was folded into the result: %q", last)
+			}
+			if got := as[string](t, message(t, final)["content"]); !strings.HasPrefix(got, "echo: ") {
+				t.Fatalf("final: %q", got)
+			}
+		})
 	}
 }
 

@@ -122,12 +122,15 @@ Edge cases:
   has one they pair up in order; otherwise all images go to the last result,
   which says so. PDFs from tool results are not supported (Droid sends them
   as `file` parts, which the gateway rejects), so leave PDF support off for
-  the model in Droid.- **Tool timeout.** A call that waits longer than `AGY_GW_TOOL_RESULT_TIMEOUT`
+  the model in Droid.
+- **Tool timeout.** A call that waits longer than `AGY_GW_TOOL_RESULT_TIMEOUT`
   resolves as a timeout error. If its result arrives later, it is reported to
   the model as text instead of being lost.
 - **New message instead of results.** If the next request carries a new user
   message where tool results were expected, the pending turn is cancelled and
-  the new message starts a fresh turn.
+  the new message starts a fresh turn; the results go in that prompt too. The
+  exception is Droid's own system messages (for example "Background task
+  completed"), which join the last result so the turn goes on.
 - **Client disconnect.** If the client disconnects mid-turn, the gateway sends
   `session/cancel` and frees the session.
 

@@ -26,22 +26,39 @@ func TestAdoptCallIDs(t *testing.T) {
 	}
 }
 
-func TestUserNote(t *testing.T) {
+func TestNoticeText(t *testing.T) {
+	note := func(text string) openai.Message {
+		m := msg("user", text)
+		m.Notice = true
+		return m
+	}
 	image := openai.Message{Role: "user", Content: openai.Content{Set: true, Parts: []openai.Part{{Type: "image_url"}}}}
 	for name, c := range map[string]struct {
 		in   []openai.Message
 		want string
 		ok   bool
 	}{
-		"one":        {[]openai.Message{msg("user", " a ")}, "a", true},
-		"two":        {[]openai.Message{msg("user", "a"), msg("user", "b")}, "a\n\nb", true},
-		"image":      {[]openai.Message{msg("user", "a"), image}, "", false},
-		"assistant":  {[]openai.Message{msg("user", "a"), msg("assistant", "b")}, "", false},
-		"empty text": {[]openai.Message{msg("user", " ")}, "", false},
+		"one":           {[]openai.Message{note(" a ")}, "a", true},
+		"two":           {[]openai.Message{note("a"), note("b")}, "a\n\nb", true},
+		"image":         {[]openai.Message{note("a"), image}, "", false},
+		"assistant":     {[]openai.Message{note("a"), msg("assistant", "b")}, "", false},
+		"empty text":    {[]openai.Message{note(" ")}, "", false},
+		"typed by user": {[]openai.Message{msg("user", "a")}, "", false},
+		"notice, typed": {[]openai.Message{note("a"), msg("user", "b")}, "", false},
+		"typed, notice": {[]openai.Message{msg("user", "a"), note("b")}, "", false},
 	} {
-		if got, ok := userNote(c.in); got != c.want || ok != c.ok {
+		if got, ok := noticeText(c.in); got != c.want || ok != c.ok {
 			t.Errorf("%s: got %q %v, want %q %v", name, got, ok, c.want, c.ok)
 		}
+	}
+}
+
+func TestNoticeDoesNotChangeFingerprint(t *testing.T) {
+	typed := msg("user", "Background task completed.")
+	notice := typed
+	notice.Notice = true
+	if fingerprint(typed) != fingerprint(notice) {
+		t.Fatal("the notice flag changed the fingerprint")
 	}
 }
 

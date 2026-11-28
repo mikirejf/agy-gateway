@@ -27,9 +27,11 @@ const (
 // instead of rejected. It returns the normalized tool_choice.
 //
 // It also normalizes r.Messages in place: a system or developer message that
-// comes after the first message of any other role becomes a user message.
-// Droid appends such messages mid-conversation (for example "Background task
-// completed"). Only the leading ones are the system prompt.
+// comes after the first message of any other role becomes a user message
+// with Notice set. Droid appends such messages mid-conversation (for example
+// "Background task completed"). Only the leading ones are the system prompt.
+// A user message made only of <system-reminder> blocks is a notice too:
+// Droid adds those after tool results (for example its TodoWrite reminder).
 func Validate(r *ChatRequest, ignoreSampling bool) (ToolChoice, *Error) {
 	if strings.TrimSpace(r.Model) == "" {
 		return "", InvalidRequest("model", "model is required")
@@ -66,11 +68,36 @@ func demoteLateSystem(msgs []Message) {
 		case "system", "developer":
 			if started {
 				msgs[i].Role = "user"
+				msgs[i].Notice = true
 			}
+		case "user":
+			started = true
+			msgs[i].Notice = isReminder(msgs[i].Content.Text())
 		default:
 			started = true
 		}
 	}
+}
+
+// isReminder reports whether text is one or more <system-reminder> blocks
+// and nothing else.
+func isReminder(text string) bool {
+	text = strings.TrimSpace(text)
+	if !strings.HasPrefix(text, "<system-reminder>") {
+		return false
+	}
+	for text != "" {
+		rest, ok := strings.CutPrefix(text, "<system-reminder>")
+		if !ok {
+			return false
+		}
+		_, after, ok := strings.Cut(rest, "</system-reminder>")
+		if !ok {
+			return false
+		}
+		text = strings.TrimSpace(after)
+	}
+	return true
 }
 
 func validateUnsupported(r *ChatRequest, ignoreSampling bool) *Error {

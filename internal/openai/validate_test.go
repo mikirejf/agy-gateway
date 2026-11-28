@@ -108,6 +108,41 @@ func TestValidateDemotesLateSystemMessages(t *testing.T) {
 	}
 }
 
+func TestValidateMarksDemotedMessagesAsNotices(t *testing.T) {
+	r := decode(t, `{"model":"m","messages":[{"role":"system","content":"s"},{"role":"user","content":"a"},{"role":"system","content":"n"},{"role":"user","content":"b"}]}`)
+	if _, err := Validate(r, false); err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []bool{false, false, true, false} {
+		if r.Messages[i].Notice != want {
+			t.Errorf("message %d: Notice = %v, want %v", i, r.Messages[i].Notice, want)
+		}
+	}
+	if r := decode(t, `{"model":"m","messages":[{"role":"user","content":"a","Notice":true}]}`); r.Messages[0].Notice {
+		t.Error("a client set Notice on the wire")
+	}
+}
+
+func TestValidateMarksRemindersAsNotices(t *testing.T) {
+	for text, want := range map[string]bool{
+		"<system-reminder>TodoWrite has not been called.</system-reminder>":                true,
+		"\n<system-reminder>a</system-reminder>\n\n<system-reminder>b</system-reminder>\n": true,
+		"<system-reminder>a</system-reminder>\nPlease also fix the tests.":                 false,
+		"Fix it.\n<system-reminder>a</system-reminder>":                                    false,
+		"<system-reminder>never closed":                                                    false,
+		"plain text":                                                                       false,
+	} {
+		body, _ := json.Marshal(map[string]any{"model": "m", "messages": []any{map[string]any{"role": "user", "content": text}}})
+		r := decode(t, string(body))
+		if _, err := Validate(r, false); err != nil {
+			t.Fatal(err)
+		}
+		if r.Messages[0].Notice != want || r.Messages[0].Role != "user" {
+			t.Errorf("%q: Notice = %v, want %v", text, r.Messages[0].Notice, want)
+		}
+	}
+}
+
 func TestIgnoreSampling(t *testing.T) {
 	r := decode(t, `{"model":"m","temperature":0.2,"max_tokens":5,"stop":["x"],"messages":[{"role":"user","content":"hi"}]}`)
 	if _, err := Validate(r, true); err != nil {
