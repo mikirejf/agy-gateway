@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/sujoshua/agy-gateway/internal/bridge"
 	"github.com/sujoshua/agy-gateway/internal/openai"
@@ -136,6 +137,10 @@ func (st *stream) ToolCall(index int, c *bridge.Call) error {
 	args := c.Args
 	for args != "" {
 		n := min(argChunk, len(args))
+		// A fragment cut inside a character would be sent as U+FFFD.
+		for n < len(args) && !utf8.RuneStart(args[n]) {
+			n--
+		}
 		part := openai.ToolCall{Index: &i, Function: openai.FunctionCall{Arguments: args[:n]}}
 		if err := st.send(openai.Delta{ToolCalls: []openai.ToolCall{part}}, nil, nil); err != nil {
 			return err

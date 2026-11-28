@@ -1643,3 +1643,28 @@ func TestFollowUpAfterAcceptedEmptyReply(t *testing.T) {
 		t.Fatalf("history was re-sent: %q", p)
 	}
 }
+
+// TestStreamedArgumentsKeepCharacters: a fragment boundary that falls inside
+// a multibyte character must not split it.
+func TestStreamedArgumentsKeepCharacters(t *testing.T) {
+	e := newEnv(t, nil)
+	city := strings.Repeat("a", 38) + "é" + strings.Repeat("č", 30)
+	e.agent.OnPrompt(func(t *acptest.Turn) (sdk.StopReason, error) {
+		_, err := t.Call("get_weather", map[string]any{"city": city})
+		return sdk.StopReasonEndTurn, err
+	})
+	s := e.stream(map[string]any{"model": "mock-1", "tools": []any{weatherTool}, "messages": []any{user("weather")}})
+	_, calls, reason, _ := s.assemble(t)
+	if reason != "tool_calls" || len(calls) != 1 {
+		t.Fatalf("missing tool call: %s %v", reason, calls)
+	}
+	var args struct {
+		City string `json:"city"`
+	}
+	if err := json.Unmarshal([]byte(as[string](t, calls[0]["arguments"])), &args); err != nil {
+		t.Fatal(err)
+	}
+	if args.City != city {
+		t.Fatalf("stream changed %q to %q", city, args.City)
+	}
+}
