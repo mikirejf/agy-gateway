@@ -50,7 +50,11 @@ session `list`/`resume`/`additionalDirectories`, `auth.logout`,
   `execute` and `read`. One process shares MCP servers by name across its
   sessions, so the gateway names each session's server `<name>-<n>` and
   approves a call only when the title names that session's own server.
-- `tools/call` `_meta` carries `antigravity.google/conversation_id` (equal to
+- **MCP calls time out after 3 minutes.** `agy acp` 1.5.x cancels a
+  `tools/call` exactly 180 s after it starts, whatever progress
+  notifications the server sends ("MCP tool call to server ... timed out
+  after 3m0s: context deadline exceeded"), and the model sees that error.
+  Image content in a `tools/call` result reaches the model.- `tools/call` `_meta` carries `antigravity.google/conversation_id` (equal to
   the ACP sessionId) and `progressToken` `<sessionId>:<n>`. It does not
   carry the ACP `toolCallId`, so correlation is by session plus FIFO order of
   `tool_call` updates vs. arriving `tools/call` requests.
