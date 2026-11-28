@@ -210,6 +210,24 @@ func promptBlocks(msgs []openai.Message, names map[string]string) []sdk.ContentB
 	return blocks
 }
 
+// spaced ends every text block that another text block follows, images in
+// between or not, with a blank line. The runtime joins a prompt's text with
+// nothing between the blocks, which would run a tool result into the user's
+// next message.
+func spaced(blocks []sdk.ContentBlock) []sdk.ContentBlock {
+	last := -1 // the latest text block
+	for i, b := range blocks {
+		if b.Text == nil {
+			continue
+		}
+		if last >= 0 && !strings.HasSuffix(blocks[last].Text.Text, "\n\n") {
+			blocks[last] = sdk.TextBlock(blocks[last].Text.Text + "\n\n")
+		}
+		last = i
+	}
+	return blocks
+}
+
 // OfficialPromptCap is the cap on the text of one prompt, all its text
 // blocks together, for the official harness. agy 1.5.18 keeps about 191,500
 // bytes of one user message and replaces the rest with "<truncated N

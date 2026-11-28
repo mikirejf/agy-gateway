@@ -811,6 +811,7 @@ func (m *Manager) serve(ctx context.Context, s *Session, rq *Request, start int,
 	if rq.JSONObject {
 		blocks = append(blocks, sdk.TextBlock(jsonInstruction))
 	}
+	blocks = spaced(blocks)
 	if limit > 0 {
 		blocks = fitText(blocks, limit-len(replay), limit)
 	}
