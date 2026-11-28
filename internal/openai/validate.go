@@ -10,6 +10,9 @@ import (
 
 var toolNameRE = regexp.MustCompile(`^[a-zA-Z0-9_-]{1,64}$`)
 
+// ValidToolName reports whether s is a valid OpenAI function name.
+func ValidToolName(s string) bool { return toolNameRE.MatchString(s) }
+
 // ToolChoice is the normalized tool_choice.
 type ToolChoice string
 
@@ -139,7 +142,7 @@ func validateTools(tools []Tool) *Error {
 		if t.Type != "function" {
 			return Unsupported(param+".type", "tool type %q is not supported; only function tools are", t.Type)
 		}
-		if !toolNameRE.MatchString(t.Function.Name) {
+		if !ValidToolName(t.Function.Name) {
 			return InvalidRequest(param+".function.name", "tool name %q must match ^[a-zA-Z0-9_-]{1,64}$", t.Function.Name)
 		}
 		if seen[t.Function.Name] {

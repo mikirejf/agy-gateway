@@ -30,11 +30,11 @@ func TestIsOwnMCPCall(t *testing.T) {
 		{"built-in file read", nil, sdk.ToolKindRead, "File ../SKILL.md", false},
 	}
 	for _, c := range cases {
-		if got := isOwnMCPCall(c.meta, c.kind, c.title, own); got != c.want {
-			t.Errorf("%s: isOwnMCPCall(%v, %q, %q) = %v, want %v", c.name, c.meta, c.kind, c.title, got, c.want)
+		if got := IsOwnMCPCall(c.meta, c.kind, c.title, own); got != c.want {
+			t.Errorf("%s: IsOwnMCPCall(%v, %q, %q) = %v, want %v", c.name, c.meta, c.kind, c.title, got, c.want)
 		}
 	}
-	if isOwnMCPCall(nil, other, "Run mcp__Script", "") {
+	if IsOwnMCPCall(nil, other, "Run mcp__Script", "") {
 		t.Error("a session without a server approved a call")
 	}
 }

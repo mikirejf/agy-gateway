@@ -6,6 +6,8 @@ import (
 	"strings"
 
 	sdk "github.com/coder/acp-go-sdk"
+
+	"github.com/sujoshua/agy-gateway/internal/openai"
 )
 
 // client is the ACP client side the runtime calls back into. The gateway
@@ -33,11 +35,7 @@ func (c *client) RequestPermission(_ context.Context, p sdk.RequestPermissionReq
 	if p.ToolCall.Kind != nil {
 		kind = *p.ToolCall.Kind
 	}
-	server := ""
-	if c.r.opt.MCPServerFor != nil {
-		server = c.r.opt.MCPServerFor(string(p.SessionId))
-	}
-	allowed := isOwnMCPCall(p.ToolCall.Meta, kind, title, server)
+	allowed := IsOwnMCPCall(p.ToolCall.Meta, kind, title, c.r.opt.MCPServerFor(string(p.SessionId)))
 	want := sdk.PermissionOptionKindRejectOnce
 	if allowed {
 		want = sdk.PermissionOptionKindAllowOnce
@@ -57,10 +55,6 @@ func (c *client) RequestPermission(_ context.Context, p sdk.RequestPermissionReq
 // server the gateway registered for the call's session. Exported for the
 // session layer, which hides these internal calls.
 func IsOwnMCPCall(meta map[string]any, kind sdk.ToolKind, title, server string) bool {
-	return isOwnMCPCall(meta, kind, title, server)
-}
-
-func isOwnMCPCall(meta map[string]any, kind sdk.ToolKind, title, server string) bool {
 	if server == "" {
 		return false
 	}
@@ -77,20 +71,7 @@ func isOwnMCPCall(meta map[string]any, kind sdk.ToolKind, title, server string) 
 		return false
 	}
 	rest, ok := strings.CutPrefix(title, "Run mcp_"+server+"_")
-	return ok && isToolName(rest)
-}
-
-// isToolName matches OpenAI function names, the only names the bridge serves.
-func isToolName(s string) bool {
-	if s == "" || len(s) > 64 {
-		return false
-	}
-	for _, r := range s {
-		if !('a' <= r && r <= 'z' || 'A' <= r && r <= 'Z' || '0' <= r && r <= '9' || r == '_' || r == '-') {
-			return false
-		}
-	}
-	return true
+	return ok && openai.ValidToolName(rest)
 }
 
 func (*client) ReadTextFile(context.Context, sdk.ReadTextFileRequest) (sdk.ReadTextFileResponse, error) {

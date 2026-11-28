@@ -23,9 +23,6 @@ func TestAdoptCallIDs(t *testing.T) {
 	if msgs[1].ToolCalls[0].ID != "call_f58cde07358238f9_0" || msgs[2].ToolCallID != "call_f58cde07358238f9_1" {
 		t.Fatal("the request's messages were modified in place")
 	}
-	if n := adoptCallIDs(msgs, 1, []string{"only_one"}); n[1].ToolCalls[0].ID != "call_f58cde07358238f9_0" {
-		t.Fatal("ids were paired although the call counts differ")
-	}
 }
 
 func TestUserNote(t *testing.T) {

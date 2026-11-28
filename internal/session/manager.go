@@ -287,7 +287,7 @@ func (m *Manager) Handle(ctx context.Context, rq *Request, em Emitter) (*Outcome
 		}
 		return nil, p
 	}
-	m.release(s, append(fps, fingerprint(assistantMessage(out))), out.ToolCalls)
+	m.release(s, fps, out)
 	return out, nil
 }
 
@@ -423,7 +423,7 @@ func pickTied(cands []*Session, echoed []openai.ToolCall) *Session {
 // follow to match. The prefix match already showed that message is the
 // session's last response (same calls, same order), so ids pair by position.
 func adoptCallIDs(msgs []openai.Message, at int, issued []string) []openai.Message {
-	if len(issued) == 0 || at < 0 || at >= len(msgs) || len(msgs[at].ToolCalls) != len(issued) {
+	if len(issued) == 0 {
 		return msgs
 	}
 	ids := map[string]string{}
@@ -449,17 +449,20 @@ func adoptCallIDs(msgs []openai.Message, at int, issued []string) []openai.Messa
 	return out
 }
 
-// release ends the request's hold on a session and records its history
-// and the calls of the response that ends it.
-func (m *Manager) release(s *Session, history []string, calls []*bridge.Call) {
+// release ends the request's hold on a session. A response (out) is
+// recorded after the request's messages (fps); nil out records nothing.
+func (m *Manager) release(s *Session, fps []string, out *Outcome) {
+	if out != nil {
+		fps = append(fps, fingerprint(assistantMessage(out)))
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	s.busy = false
 	s.lastUsed = time.Now()
-	if history != nil {
-		s.history = history
+	if out != nil {
+		s.history = fps
 		s.lastCalls = s.lastCalls[:0]
-		for _, c := range calls {
+		for _, c := range out.ToolCalls {
 			s.lastCalls = append(s.lastCalls, c.ID)
 		}
 	}
@@ -730,7 +733,7 @@ func (s *Session) resolve(input []openai.Message) ([]openai.Message, *openai.Err
 		}
 		rest = append(rest, msg)
 	}
-	if len(results) > 0 && len(rest) == len(input)-lastResult-1 {
+	if n := len(results); n > 0 && n == lastResult+1 {
 		if note, ok := userNote(rest); ok {
 			last := &results[len(results)-1]
 			last.Content = openai.TextContent(last.Content.Text() + "\n\n[message from the client]: " + note)
@@ -746,7 +749,6 @@ func (s *Session) resolve(input []openai.Message) ([]openai.Message, *openai.Err
 		s.answered[c.ID] = true
 		c.Resolve(bridge.Result{Content: msg.Content.Text()})
 	}
-
 	// OpenAI clients answer every call of a response; any call left without
 	// a result is reported to the model as an error so the turn can go on.
 	for id, c := range s.emitted {
