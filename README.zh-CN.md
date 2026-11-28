@@ -368,7 +368,7 @@ AGY_GW_HARNESS_PATCH_CMD="python3 /opt/agy-patch/agy-limit-patch.py --dsh /opt/a
 ## 限制
 
 - **并行调用。** runtime 会把"并行"的工具调用逐个执行，所以它们以连续多轮、每轮一个调用的形式到达客户端。网关在调用发出后立即返回，不会等待收集更多调用。
-- **用量时机。** `prompt_tokens` 是最近一次模型调用之后的上下文大小（runtime 的 `usage_update`），其中包含 runtime 自带的系统提示词，大约 13–45k token。runtime 只在一轮结束时报告这一轮的输出，所以停在 `tool_calls` 的响应的 `completion_tokens` 为 0，最终响应带的是整轮的输出。不返回 `cached_tokens`：runtime 把一轮中每次模型调用的缓存读取加在一起，这个数不对应任何一条 prompt。
+- **用量时机。** `prompt_tokens` 是最近一次模型调用之后的上下文大小（runtime 的 `usage_update`），其中包含 runtime 自带的系统提示词，大约 13–45k token。runtime 只在一轮结束时报告这一轮的输出，所以停在 `tool_calls` 的响应的 `completion_tokens` 为 0，最终响应带的是整轮的输出。不返回 `cached_tokens`：runtime 把一轮中每次模型调用的缓存读取加在一起，这个数不对应任何一条 prompt。gateway 会在 info 级别为每一轮（包括被取消的轮次）记录 runtime 报告的数值，日志消息为 `turn usage`（`stop`、`input_tokens`、`cached_read_tokens`、`output_tokens`、`thought_tokens`，已知时还有 `context`）。`input_tokens` 不含缓存读取，所以 `cached_read_tokens / (input_tokens + cached_read_tokens)` 就是这一轮各次模型调用的缓存命中率。
 - **采样参数。** 采样参数和强制工具选择无法传给 runtime。
 - **修改过的历史。** 客户端修改或截断过的历史无法应用到已有会话，会新建会话并重放历史，这不是原样还原。
 - **崩溃恢复。** runtime 崩溃后，空闲会话通过 ACP `session/resume` 恢复。进行中的那一轮会丢失，客户端收到错误，重试时会重放历史。

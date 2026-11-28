@@ -955,6 +955,9 @@ func (s *Session) startTurn(ctx context.Context, blocks []sdk.ContentBlock) {
 			return
 		}
 		resp, err := conn.Prompt(ctx, sdk.PromptRequest{SessionId: sdk.SessionId(s.id), Prompt: blocks})
+		if err == nil {
+			s.logTurnUsage(resp.StopReason, resp.Usage)
+		}
 		s.q.push(event{kind: evDone, stop: resp.StopReason, usage: resp.Usage, err: err})
 	}()
 }
@@ -1172,6 +1175,39 @@ func (s *Session) turnUsage(u *sdk.Usage) *openai.Usage {
 		res.CompletionTokensDetails = &openai.CompletionTokensDetails{ReasoningTokens: *u.ThoughtTokens}
 	}
 	return res
+}
+
+// logTurnUsage logs the runtime's own counts for a turn, which the response's
+// usage cannot carry, for every turn the runtime ends, canceled ones
+// included. input_tokens excludes the cached reads, so cached/(input+cached)
+// is how much of the turn's prompts the cache served. Both are sums over
+// every model call of the turn. context is the size after the latest model
+// call, when the runtime reported it.
+func (s *Session) logTurnUsage(stop sdk.StopReason, u *sdk.Usage) {
+	if u == nil {
+		return
+	}
+	attrs := []any{
+		logSession(s.id),
+		slog.String("stop", string(stop)),
+		slog.Int("input_tokens", u.InputTokens),
+		slog.Int("cached_read_tokens", zeroIfNil(u.CachedReadTokens)),
+		slog.Int("output_tokens", u.OutputTokens),
+		slog.Int("thought_tokens", zeroIfNil(u.ThoughtTokens)),
+	}
+	s.mu.Lock()
+	if s.context != nil {
+		attrs = append(attrs, slog.Int("context", *s.context))
+	}
+	s.mu.Unlock()
+	s.m.log.Info("turn usage", attrs...)
+}
+
+func zeroIfNil(n *int) int {
+	if n == nil {
+		return 0
+	}
+	return *n
 }
 
 func upstreamError(err error) *openai.Error {

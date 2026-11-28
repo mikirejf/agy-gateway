@@ -606,7 +606,12 @@ gateway falls back to the official harness and `/readyz` reports
   only when the turn ends, so a response that stops at `tool_calls` has
   `completion_tokens: 0`; the final response carries the whole turn's output.
   `cached_tokens` is left out: the runtime sums cached reads over every model
-  call of a turn, which describes no single prompt.
+  call of a turn, which describes no single prompt. The gateway logs the
+  runtime's counts for each turn, canceled ones included, at info level as
+  `turn usage` (`stop`, `input_tokens`, `cached_read_tokens`,
+  `output_tokens`, `thought_tokens`, and `context` when known). `input_tokens` excludes the cached reads, so
+  `cached_read_tokens / (input_tokens + cached_read_tokens)` is the cache hit
+  rate of the turn's model calls.
 - **Sampling.** Sampling parameters and forced tool choice cannot be passed to
   the runtime.
 - **Edited history.** History that the client edited or truncated cannot be

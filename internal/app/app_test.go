@@ -42,10 +42,29 @@ type env struct {
 	kill  func() // like stop, but leaves the HTTP server to the cleanup
 
 	active atomic.Int64 // chat requests the gateway is still serving
+	logs   *syncBuffer  // what the gateway has logged
 
 	closedAtStop []string // session/close calls the runtime had seen when the previous gateway stopped
 	home         string   // AGY_GW_RUNTIME_HOME
 	work         string   // AGY_GW_WORKDIR
+}
+
+// syncBuffer is a log sink that tests read while the gateway writes to it.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 func newEnv(t *testing.T, mutate func(*config.Config)) *env {
@@ -82,11 +101,12 @@ func startEnvIn(t *testing.T, dir string, mutate func(*config.Config), agent *ac
 	if mutate != nil {
 		mutate(cfg)
 	}
-	level := slog.LevelError
+	level := slog.LevelInfo
 	if testing.Verbose() {
 		level = slog.LevelDebug
 	}
-	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
+	logs := &syncBuffer{}
+	log := slog.New(slog.NewTextHandler(io.MultiWriter(os.Stderr, logs), &slog.HandlerOptions{Level: level}))
 	agent.SetHome(cfg.RuntimeHome)
 	ctx, cancel := context.WithCancel(context.Background())
 	a, err := app.New(ctx, cfg, log, "test", agent.Starter())
@@ -95,7 +115,7 @@ func startEnvIn(t *testing.T, dir string, mutate func(*config.Config), agent *ac
 	}
 	done := make(chan struct{})
 	go func() { defer close(done); _ = a.Run(ctx) }()
-	e := &env{t: t, agent: agent, app: a, home: cfg.RuntimeHome, work: cfg.WorkDir}
+	e := &env{t: t, agent: agent, app: a, logs: logs, home: cfg.RuntimeHome, work: cfg.WorkDir}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		e.active.Add(1)
 		defer e.active.Add(-1)
@@ -536,6 +556,13 @@ func TestToolLoop(t *testing.T) {
 	if !reflect.DeepEqual(usage, want) {
 		t.Fatalf("usage: %v, want %v", usage, want)
 	}
+	// The log has the runtime's sums, with the cached reads the response lacks,
+	// once for the turn, not for the tool-call response that did not end it.
+	logged := e.logs.String()
+	const line = `input_tokens=200 cached_read_tokens=10 output_tokens=8 thought_tokens=6 context=110`
+	if strings.Count(logged, "turn usage") != 1 || !strings.Contains(logged, line) {
+		t.Fatalf("want one line with %s in the log:\n%s", line, logged)
+	}
 
 	ids := e.agent.Sessions()
 	if len(ids) != 1 {
@@ -879,6 +906,10 @@ func TestUsageWithoutContextUpdates(t *testing.T) {
 	if got := as[map[string]any](t, resp["usage"]); !reflect.DeepEqual(got, want) {
 		t.Fatalf("usage: %v, want %v", got, want)
 	}
+	// The log leaves the context out instead of guessing it.
+	if line := `input_tokens=100 cached_read_tokens=5 output_tokens=6 thought_tokens=3` + "\n"; !strings.Contains(e.logs.String(), line) {
+		t.Fatalf("want %s in the log:\n%s", line, e.logs.String())
+	}
 
 	// A tool-call response has no usage until a usage_update arrives.
 	e.agent.OnPrompt(func(t *acptest.Turn) (sdk.StopReason, error) {
@@ -905,6 +936,9 @@ func TestUsageNeverInvented(t *testing.T) {
 	s := e.stream(map[string]any{"model": "mock-1", "stream_options": map[string]any{"include_usage": true}, "messages": []any{user("x")}})
 	if _, _, _, usage := s.assemble(t); usage != nil || !s.done {
 		t.Fatalf("stream usage without runtime counts: %v", usage)
+	}
+	if strings.Contains(e.logs.String(), "turn usage") {
+		t.Fatalf("a usage line without runtime counts:\n%s", e.logs.String())
 	}
 }
 
@@ -1395,6 +1429,9 @@ func TestUserTextAfterToolResultIsItsOwnPrompt(t *testing.T) {
 			}
 			if strings.Contains(last, "[message from the client]") {
 				t.Fatalf("the user's text was folded into the result: %q", last)
+			}
+			if logged := e.logs.String(); strings.Count(logged, "turn usage") != 2 || !strings.Contains(logged, "stop="+string(sdk.StopReasonCancelled)) {
+				t.Fatalf("the canceled turn's usage must be logged too:\n%s", logged)
 			}
 			if got := as[string](t, message(t, final)["content"]); !strings.HasPrefix(got, "echo: ") {
 				t.Fatalf("final: %q", got)
