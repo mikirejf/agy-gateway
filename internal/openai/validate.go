@@ -41,9 +41,9 @@ func Validate(r *ChatRequest, ignoreSampling bool) (ToolChoice, *Error) {
 		return "", InvalidRequest("stream_options", "stream_options is only allowed when stream is true")
 	}
 	switch r.ReasoningEffort {
-	case "", "low", "medium", "high":
+	case "", "low", "medium", "high", "xhigh":
 	default:
-		return "", Unsupported("reasoning_effort", "reasoning_effort %q is not supported; use low, medium or high", r.ReasoningEffort)
+		return "", Unsupported("reasoning_effort", "reasoning_effort %q is not supported; use low, medium, high or xhigh", r.ReasoningEffort)
 	}
 	if err := validateTools(r.Tools); err != nil {
 		return "", err

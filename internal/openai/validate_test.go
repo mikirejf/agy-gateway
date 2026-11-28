@@ -25,6 +25,7 @@ func TestValidateAccepts(t *testing.T) {
 		`{"model":"m","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}]}`,
 		`{"model":"m","messages":[{"role":"user","content":"hi"}],"n":1,"response_format":{"type":"text"},"reasoning_effort":"low","user":"u","metadata":{"a":"b"}}`,
 		`{"model":"m","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_object"}}`,
+		`{"model":"m","messages":[{"role":"user","content":"hi"}],"reasoning_effort":"xhigh"}`,
 	} {
 		if _, err := Validate(decode(t, s), false); err != nil {
 			t.Errorf("%s: unexpected error %v", s, err)

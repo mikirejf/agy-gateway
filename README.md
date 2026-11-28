@@ -353,7 +353,7 @@ them all with their defaults.
 | `parallel_tool_calls` | `false` answers with one call per response; the next call follows in the next round. |
 | `stream_options.include_usage` | Supported. The usage chunk is the last chunk and has empty `choices`. |
 | `usage` | Real runtime counts, including cached and reasoning tokens. If the runtime reports none, the field is omitted rather than invented. |
-| `reasoning_effort` | `low`/`medium`/`high` selects the matching thinking variant. |
+| `reasoning_effort` | `low`/`medium`/`high`/`xhigh` selects the matching thinking variant of a model id without one; a model without that level runs at its default. |
 | `finish_reason` | `stop`, `tool_calls`, `length`, and `content_filter`. |
 | `response_format` | `text`, and `json_object` as best effort; see below. |
 | `user` | Further isolates sessions within one API key. |
