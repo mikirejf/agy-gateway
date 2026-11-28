@@ -90,7 +90,6 @@ type Session struct {
 	owner    string
 	toolsKey string
 	workDir  string
-	tenant   *bridge.Tenant
 	mcpName  string // name of the tenant's MCP server, "" without tools
 	q        *queue
 
@@ -98,6 +97,10 @@ type Session struct {
 	busy        bool
 	closed      bool
 	needsResume bool
+	// tenant is the bridge server of the session's tools. It is nil without
+	// tools, and for a session restored after a gateway restart until a
+	// request that matches it brings the tools.
+	tenant *bridge.Tenant
 	// parked sessions are closed in the runtime but keep their files, work
 	// dir and tenant; they match requests like live ones, and a request
 	// resumes them. They do not count toward MaxSessions.

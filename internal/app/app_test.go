@@ -39,8 +39,11 @@ type env struct {
 	app   *app.App
 	url   string
 	stop  func() // shuts the gateway down and waits until Run returns
-	home  string // AGY_GW_RUNTIME_HOME
-	work  string // AGY_GW_WORKDIR
+	kill  func() // like stop, but leaves the HTTP server to the cleanup
+
+	closedAtStop []string // session/close calls the runtime had seen when the previous gateway stopped
+	home         string   // AGY_GW_RUNTIME_HOME
+	work         string   // AGY_GW_WORKDIR
 }
 
 func newEnv(t *testing.T, mutate func(*config.Config)) *env {
@@ -53,7 +56,13 @@ func newEnv(t *testing.T, mutate func(*config.Config)) *env {
 // startEnv starts a gateway on agent without waiting for it to be ready.
 func startEnv(t *testing.T, mutate func(*config.Config), agent *acptest.Agent) *env {
 	t.Helper()
-	dir := t.TempDir()
+	return startEnvIn(t, t.TempDir(), mutate, agent)
+}
+
+// startEnvIn starts a gateway whose work dir and runtime home are in dir, so
+// a second gateway can start on what the first left there.
+func startEnvIn(t *testing.T, dir string, mutate func(*config.Config), agent *acptest.Agent) *env {
+	t.Helper()
 	cfg, err := config.Load(func(k string) string {
 		switch k {
 		case "AGY_GW_API_KEYS":
@@ -85,13 +94,16 @@ func startEnv(t *testing.T, mutate func(*config.Config), agent *acptest.Agent) *
 	done := make(chan struct{})
 	go func() { defer close(done); _ = a.Run(ctx) }()
 	srv := httptest.NewServer(a.Handler())
-	stop := sync.OnceFunc(func() {
-		srv.Close()
+	kill := sync.OnceFunc(func() {
 		cancel()
 		<-done
 	})
+	stop := sync.OnceFunc(func() {
+		srv.Close()
+		kill()
+	})
 	t.Cleanup(stop)
-	return &env{t: t, agent: agent, app: a, url: srv.URL, stop: stop, home: cfg.RuntimeHome, work: cfg.WorkDir}
+	return &env{t: t, agent: agent, app: a, url: srv.URL, stop: stop, kill: kill, home: cfg.RuntimeHome, work: cfg.WorkDir}
 }
 
 // stateFile is where the fake runtime keeps a session's conversation.
@@ -2046,23 +2058,22 @@ func TestPatchedHarnessDoesNotCapPrompts(t *testing.T) {
 	}
 }
 
-// TestShutdownPurgesClosedSessions: the gateway exits only after it has
-// deleted the runtime's files of the sessions it closed.
-func TestShutdownPurgesClosedSessions(t *testing.T) {
+// TestShutdownPurgesSessionsThatWereClosed: the gateway exits only after it
+// has deleted the runtime's files of the sessions it closed.
+func TestShutdownPurgesSessionsThatWereClosed(t *testing.T) {
 	e := newEnv(t, nil)
 	if status, out := e.chat(map[string]any{"model": "mock-1", "messages": []any{user("hello")}}); status != 200 {
 		t.Fatalf("%d %v", status, out)
 	}
-	ids := e.agent.Sessions()
-	if len(ids) != 1 {
-		t.Fatalf("sessions: %v", ids)
-	}
-	brain := filepath.Join(e.home, ".gemini", "antigravity-cli", "brain", ids[0])
-	if err := os.MkdirAll(brain, 0o700); err != nil {
-		t.Fatal(err)
+	kept := e.agent.Sessions()[0]
+	// A request that fails closes its session for good.
+	e.agent.OnPrompt(func(*acptest.Turn) (sdk.StopReason, error) { return "", errors.New("boom") })
+	if status, _ := e.chat(map[string]any{"model": "mock-1", "messages": []any{user("break")}}); status == 200 {
+		t.Fatal("want an error")
 	}
 	e.stop()
-	if _, err := os.Stat(brain); !os.IsNotExist(err) {
-		t.Fatalf("the closed session's files are still there after shutdown: %v", err)
+	files, _ := filepath.Glob(e.stateFile("*"))
+	if !slices.Equal(files, []string{e.stateFile(kept)}) {
+		t.Fatalf("after shutdown only the live session's files remain: %v", files)
 	}
 }

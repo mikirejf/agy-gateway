@@ -42,8 +42,12 @@ type Options struct {
 	// MaxPromptBytes caps the text of one prompt, replay included; 0 means no
 	// cap. The official harness cuts a user message at about 191,500 bytes.
 	MaxPromptBytes int
-	SweepInterval  time.Duration
-	Logger         *slog.Logger
+	// IndexPath is the file in which the manager leaves its sessions on
+	// shutdown and from which it takes them back on start; empty turns it off,
+	// and shutdown then deletes the sessions' state.
+	IndexPath     string
+	SweepInterval time.Duration
+	Logger        *slog.Logger
 }
 
 // Manager owns all sessions of one runtime.
@@ -75,7 +79,9 @@ func NewManager(ctx context.Context, opt Options) *Manager {
 	if opt.SweepInterval <= 0 {
 		opt.SweepInterval = time.Minute
 	}
-	return &Manager{opt: opt, log: opt.Logger, ctx: ctx, sessions: map[string]*Session{}, calls: map[string]*Session{}}
+	m := &Manager{opt: opt, log: opt.Logger, ctx: ctx, sessions: map[string]*Session{}, calls: map[string]*Session{}}
+	m.restore()
+	return m
 }
 
 // Request is a validated chat request.
@@ -187,15 +193,15 @@ func (m *Manager) RuntimeRestarted(error) {
 	}
 }
 
-// Run sweeps idle sessions until ctx ends, then closes all sessions and
-// waits until their runtime state is deleted.
+// Run sweeps idle sessions until ctx ends, then saves the sessions for the
+// next gateway and waits until the runtime state of closed ones is deleted.
 func (m *Manager) Run(ctx context.Context) {
 	t := time.NewTicker(m.opt.SweepInterval)
 	defer t.Stop()
 	for {
 		select {
 		case <-ctx.Done():
-			m.CloseAll()
+			m.shutdown()
 			m.closing.Wait()
 			return
 		case <-t.C:
@@ -228,19 +234,6 @@ func (m *Manager) sweep() {
 	}
 	for _, s := range toPurge {
 		m.close(s, "parked session expired")
-	}
-}
-
-// CloseAll closes every session.
-func (m *Manager) CloseAll() {
-	m.mu.Lock()
-	all := make([]*Session, 0, len(m.sessions))
-	for _, s := range m.sessions {
-		all = append(all, s)
-	}
-	m.mu.Unlock()
-	for _, s := range all {
-		m.close(s, "shutdown")
 	}
 }
 
@@ -294,6 +287,7 @@ func (m *Manager) close(s *Session, reason string) {
 	}
 	s.closed = true
 	open := !s.needsResume // the runtime holds the session open
+	tenant := s.tenant
 	delete(m.sessions, s.id)
 	for id, owner := range m.calls {
 		if owner == s {
@@ -305,7 +299,7 @@ func (m *Manager) close(s *Session, reason string) {
 	m.closing.Add(1)
 	m.mu.Unlock()
 	m.log.Info("closing session", logSession(s.id), logReason(reason))
-	m.opt.Bridge.Remove(s.tenant)
+	m.opt.Bridge.Remove(tenant)
 	t := s.currentTurn()
 	ctx := context.WithoutCancel(m.ctx)
 	if t.active() {
@@ -347,6 +341,7 @@ func (m *Manager) Handle(ctx context.Context, rq *Request, em Emitter) (*Outcome
 			m.release(s, nil, nil, nil)
 			return nil, &Partial{Err: oerr}
 		}
+		m.attach(s, rq)
 		if err := m.prepare(ctx, s, rq); err != nil {
 			m.log.Warn("cannot reuse session; starting a new one", logSession(s.id), slog.Any("err", err))
 			m.release(s, nil, nil, nil)
@@ -404,6 +399,22 @@ func (m *Manager) unpark(s *Session) *openai.Error {
 	s.parked = false
 	m.mu.Unlock()
 	return nil
+}
+
+// attach registers the tool server of a session restored after a restart,
+// from the tools of the request that matched it: the tool set is the same, or
+// the session would not have matched.
+func (m *Manager) attach(s *Session, rq *Request) {
+	m.mu.Lock()
+	need := s.tenant == nil && len(rq.Tools) > 0
+	m.mu.Unlock()
+	if !need {
+		return
+	}
+	t := m.opt.Bridge.Register(rq.Tools, s)
+	m.mu.Lock()
+	s.tenant = t
+	m.mu.Unlock()
 }
 
 // prepare resumes a session that the runtime no longer holds open, after a
@@ -649,7 +660,9 @@ func (m *Manager) MCPServerName(sessionID string) string {
 }
 
 func (m *Manager) mcpServers(s *Session) []sdk.McpServer {
+	m.mu.Lock()
 	t := s.tenant
+	m.mu.Unlock()
 	if t == nil {
 		return []sdk.McpServer{}
 	}

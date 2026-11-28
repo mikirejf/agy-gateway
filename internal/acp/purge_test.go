@@ -6,6 +6,39 @@ import (
 	"testing"
 )
 
+func TestWorkDirsAreOnlyThoseOfTheRuntime(t *testing.T) {
+	root := t.TempDir()
+	work := filepath.Join(root, "work")
+	r := New(Options{WorkDir: work})
+	dir, err := r.NewWorkDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(root, "other")
+	for _, p := range []string{other, work, filepath.Join(work, "x"), filepath.Join(work, "..", "other"), filepath.Join(dir, "sub"), root + "/work-evil/s-1"} {
+		if err := os.MkdirAll(p, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		r.RemoveWorkDir(p)
+		if _, err := os.Stat(p); err != nil {
+			t.Errorf("%s was removed", p)
+		}
+		if r.EnsureWorkDir(p+"-new") == nil {
+			t.Errorf("%s-new was created", p)
+		}
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.EnsureWorkDir(dir); err != nil {
+		t.Fatal(err)
+	}
+	r.RemoveWorkDir(dir)
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("a session's own directory must be removed: %v", err)
+	}
+}
+
 func TestPurgeRemovesClosedSessionFromBothStateLayouts(t *testing.T) {
 	dir := t.TempDir()
 	const id, other = "4f2a-closed", "9c1b-open"

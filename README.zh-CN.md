@@ -33,7 +33,7 @@
 - **原生工具调用。** 客户端定义的工具会变成原生 MCP 工具，由 runtime 通过本机回环地址上的 MCP server 调用。网关不在 prompt 里描述工具，也不从模型输出的文本中解析工具调用。
 - **对客户端无状态。** 网关根据请求本身找到对应的 runtime 会话，客户端不需要自定义 header、cookie 或会话 ID。
 - **流式输出与用量。** 支持 SSE 流式输出、`reasoning_content`，以及 runtime 报告的真实 token 用量。
-- **故障恢复。** runtime 崩溃后会退避重启，空闲会话会被恢复。空闲会话会被挂起，下一个请求用 `session/resume` 重新打开它，不需要重放历史。
+- **故障恢复。** runtime 崩溃后会退避重启，空闲会话会被恢复。空闲会话会被挂起，下一个请求用 `session/resume` 重新打开它，不需要重放历史。网关重启后会话也会保留。
 - **一个实例一个账号。** 每个实例运行一个 runtime 进程，对应一个 Google 账号。两个账号就运行两个实例。
 
 兼容性只以测试覆盖到的部分为准，见 [API 兼容性](#api-兼容性) 和 [限制](#限制)。
@@ -64,6 +64,8 @@ client ──HTTP──▶ server ──▶ session.Manager ──ACP (stdio)─
 - **没有匹配。** 如果没有匹配的会话，例如崩溃时丢失了进行中的那一轮、客户端修改了历史或会话文件被删除，就新建一个 runtime 会话，并把之前的历史重放一次（见下文）。
 
 **挂起的会话。** 空闲超过 `AGY_GW_SESSION_TTL` 的会话会被挂起：网关发送 `session/close`，但保留 runtime 的对话文件、会话的工作目录和它的工具 server，请求仍然可以匹配到它。下一个匹配的请求用 ACP `session/resume` 重新打开它，模型保留完整上下文，只发送新输入，不需要重放。挂起的会话不计入 `AGY_GW_MAX_SESSIONS`；网关满了之后，会挂起最久未使用的空闲会话来腾出位置。挂起的会话在 `AGY_GW_SESSION_RETENTION` 内没有被使用，就会连同文件一起删除。如果 runtime 无法恢复某个会话（例如文件已丢失），网关会删除它，并用新会话加重放来处理这个请求，客户端看不到错误。一个挂起的会话在磁盘上约占 1 MB。
+
+**网关重启。** 收到 SIGTERM 后，网关取消正在进行的轮次，把会话写入索引文件 `$AGY_GW_RUNTIME_HOME/.local/state/agy-gateway/sessions.json`（权限 0600），不关闭会话，也不删除它们的文件。新的网关启动时读取索引并立即删除它，把这些会话恢复为挂起的会话：匹配到某个会话的请求会用 `session/resume` 恢复它，并按该请求的工具注册新的工具 server，模型保留完整上下文。关闭时还在等待工具结果的调用会丢失，迟到的结果会作为新的 prompt 到达。超过 `AGY_GW_SESSION_RETENTION` 未使用的会话会在启动时删除。格式版本不同或无法读取的索引，会连同它列出的会话一起删除，这些对话会被重放。关闭时正在处理请求的会话也会被删除；索引写不进去时，所有会话都会被删除。崩溃（SIGKILL、断电）不会留下索引，这些会话会被重放，它们的文件留在原处，直到 runtime 状态被清理。索引必须和 runtime 状态在同一个卷上（默认就是），否则它指向的文件会丢失。
 
 **历史重放。** 新的 runtime 会话对之前的对话一无所知，所以网关把之前的消息转成纯文本（`[user]: …`、`[assistant called tool …]`、`[result of tool …]: …`），包在 `<conversation>…</conversation>` 里，放在本次新输入前面，作为第一条 prompt 发出。它从最新的消息往前保留，总量不超过 `AGY_GW_REPLAY_BUDGET` 字节，更早的消息用 `[N earlier messages omitted]` 代替；超过预算四分之一的单条消息会先删去中间一段（`[N bytes omitted]`），免得一条大消息把所有更早的消息挤掉。runtime 对单条消息只读取约 191,500 字节，所以在官方 harness 上，一条 prompt 的文本（含重放）不会超过 188,000 字节：重放只用新输入剩下的空间；新输入自己就超限时，会从最大的文本块中间删去一段。设置了 `AGY_GW_HARNESS_PATCH_CMD` 时，打过补丁的 harness 会读取完整的消息，所以不再限制长度，重放只受 `AGY_GW_REPLAY_BUDGET` 约束。这不是原样还原：图片变成 `[image]` 占位，历史中的工具调用变成文字描述。重放之后的新工具调用仍然走原生 MCP 桥。
 
@@ -145,7 +147,7 @@ AGY_GW_RUNTIME_CMD=/opt/agy/agy_acp_server.par ./bin/agy-gateway login
 curl -s localhost:8080/v1/chat/completions -H 'Authorization: Bearer change-me' -H 'Content-Type: application/json' -d '{"model":"gemini-3.8-flash-low","messages":[{"role":"user","content":"hi"}]}'
 ```
 
-runtime 的状态（登录信息和对话）保存在 `$AGY_GW_RUNTIME_HOME/.gemini/antigravity-acp`（`agy acp` 为 `.gemini/antigravity-cli`）。网关关闭会话时会删除该会话的对话文件。`AGY_GW_RUNTIME_HOME` 默认是 `$HOME`。
+runtime 的状态（登录信息和对话）保存在 `$AGY_GW_RUNTIME_HOME/.gemini/antigravity-acp`（`agy acp` 为 `.gemini/antigravity-cli`）。网关彻底放弃一个会话时才会删除该会话的对话文件，挂起或停止网关时不会。`AGY_GW_RUNTIME_HOME` 默认是 `$HOME`。
 
 ### 自动下载 runtime
 
@@ -189,8 +191,8 @@ docker build -t agy-gateway .
 ## 生产环境运行
 
 - **健康检查。** 只要进程还在服务，`GET /healthz` 就返回 200。`GET /readyz` 只有在 runtime 完成初始化并拿到模型列表后才返回 200，否则返回 503 和状态说明。注意第一次启动较慢。
-- **一个账号一个实例。** 会话保存在进程内，所以每个账号只运行一个实例，并配一个独立的持久化 `/data`。不要让两个实例共用同一个 `/data`。
-- **关闭。** 收到 SIGTERM 后，网关停止接收新请求，最多等待 20 秒让进行中的请求完成，然后关闭会话并停止 runtime。强制终止前请至少给进程留 40 秒。
+- **一个账号一个实例。** 会话保存在进程内和它的会话索引文件里，所以每个账号只运行一个实例，并配一个独立的持久化 `/data`。不要让两个实例共用同一个 `/data`。
+- **关闭。** 收到 SIGTERM 后，网关停止接收新请求，最多等待 20 秒让进行中的请求完成，然后取消正在进行的轮次，保存会话供下次启动使用（见“网关重启”），并停止 runtime。强制终止前请至少给进程留 40 秒。
 - **网络。** 请设置 `AGY_GW_API_KEYS`。留空会接受任何调用方，只适合在私有网络中使用。
 
 ## 配置
@@ -370,7 +372,7 @@ AGY_GW_HARNESS_PATCH_CMD="python3 /opt/agy-patch/agy-limit-patch.py --dsh /opt/a
 - **采样参数。** 采样参数和强制工具选择无法传给 runtime。
 - **修改过的历史。** 客户端修改或截断过的历史无法应用到已有会话，会新建会话并重放历史，这不是原样还原。
 - **崩溃恢复。** runtime 崩溃后，空闲会话通过 ACP `session/resume` 恢复。进行中的那一轮会丢失，客户端收到错误，重试时会重放历史。
-- **关闭会话。** `session/close` 尽力而为，并保留会话的对话文件。网关彻底关闭会话时才会自行删除这些文件：超过 `AGY_GW_SESSION_RETENTION`、请求失败或恢复失败之后，以及关闭网关时。
+- **关闭会话。** `session/close` 尽力而为，并保留会话的对话文件。网关彻底关闭会话时才会自行删除这些文件：超过 `AGY_GW_SESSION_RETENTION`、以及请求失败或恢复失败之后。关闭网关时会保留它们，供下次启动使用。
 - **清理间隔。** 每分钟清理一次；`AGY_GW_SESSION_TTL` 短于两分钟时，每个 TTL 清理两次。
 
 ## 开发

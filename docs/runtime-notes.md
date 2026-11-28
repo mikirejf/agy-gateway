@@ -86,6 +86,11 @@ Measured on agy 1.5.x:
   files continuously, so they survive a kill.
 - The gateway parks idle sessions this way, closing without deleting, and
   deletes the files itself when it gives a session up.
+- On shutdown the gateway sends no `session/close`: it writes an index of its
+  sessions (ids, work dirs, message fingerprints, call ids) and the runtime
+  is stopped. The next gateway resumes them in its new runtime process, so
+  the tool server's name (`<name>-<n>`) must not collide with a restored
+  one; the numbering starts above the highest restored number.
 
 ## Distribution and startup
 

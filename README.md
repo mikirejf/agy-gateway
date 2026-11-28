@@ -50,7 +50,7 @@ Antigravity account, including function calling and streaming.
   usage reported by the runtime.
 - **Recovery.** The runtime is restarted with backoff after a crash, and idle
   sessions resume. Idle sessions are parked and resumed on their next request,
-  without a replay.
+  without a replay. Sessions also survive a gateway restart.
 - **One account per instance.** One runtime process, and so one Google
   account, per instance. For two accounts, run two instances.
 
@@ -102,6 +102,23 @@ resume a session, for example because its files are gone after a restart
 (a runtime that already opened a session keeps it in memory), the gateway deletes
 it and serves the request from a new session with a replay; the client sees
 no error. A parked session takes about 1 MB on disk.
+
+**Gateway restarts.** On SIGTERM the gateway cancels running turns and writes
+its sessions to an index file, `$AGY_GW_RUNTIME_HOME/.local/state/agy-gateway/sessions.json`
+(mode 0600). It does not close them and does not delete their files. The next
+gateway reads the index at start, deletes it right away, and takes the
+sessions back as parked sessions: a request that matches one resumes it with
+`session/resume`, with a new tool server for the request's tools, and the
+model keeps its whole context. Calls that were waiting for a tool result at
+shutdown are lost; a late result arrives as a new prompt. Sessions unused for
+`AGY_GW_SESSION_RETENTION` are deleted at start instead. An index of another
+format version, or one that cannot be read, is deleted together with the
+sessions it lists, and their chats are replayed. A session that was serving a
+request at shutdown is deleted too, and so is every session when the index
+cannot be written. A crash (SIGKILL, power loss) leaves no index, so its
+sessions are replayed; their files stay until the runtime state is cleaned
+up. The index must be on the same volume as the runtime state, which is the
+default, or the files it points to are gone.
 
 **Transcript replay.** A new runtime session knows nothing of the
 conversation, so the gateway renders the earlier messages as plain text
@@ -254,8 +271,8 @@ curl -s localhost:8080/v1/chat/completions -H 'Authorization: Bearer change-me' 
 The runtime keeps its state (sign-in and conversations) in
 `$AGY_GW_RUNTIME_HOME/.gemini/antigravity-acp`, or in
 `.gemini/antigravity-cli` for `agy acp`. `AGY_GW_RUNTIME_HOME` defaults to
-`$HOME`. The gateway deletes a session's conversation files when it closes
-the session.
+`$HOME`. The gateway deletes a session's conversation files when it gives the
+session up, not when it parks it or stops.
 
 ### Automatic runtime download
 
@@ -327,12 +344,13 @@ Image details:
   serves. `GET /readyz` answers 200 only when the runtime is initialized and
   has models, and otherwise 503 with a status string. Allow for the slow
   first start.
-- **One instance per account.** Sessions live in the process, so run a single
-  instance per account, with its own persistent `/data`. Do not run two
-  instances on the same `/data`.
+- **One instance per account.** Sessions live in the process and
+  its session index, so run a single instance per account, with its own
+  persistent `/data`. Do not run two instances on the same `/data`.
 - **Shutdown.** On SIGTERM the gateway stops accepting requests, waits up to
-  20 s for open requests, then closes sessions and stops the runtime. Give
-  the process at least 40 s to stop before it is killed.
+  20 s for open requests, then cancels running turns, saves its sessions for
+  the next start (see Gateway restarts) and stops the runtime. Give the
+  process at least 40 s to stop before it is killed.
 - **Network.** Set `AGY_GW_API_KEYS`. An empty value accepts any caller and
   is only sensible on a private network.
 
@@ -598,8 +616,8 @@ gateway falls back to the official harness and `/readyz` reports
   error, and its retry is replayed.
 - **Session close.** `session/close` is best effort and keeps the session's
   conversation files. The gateway deletes them itself when it closes a session
-  for good: after `AGY_GW_SESSION_RETENTION`, after a failed request or a failed
-  resume, and on shutdown.
+  for good: after `AGY_GW_SESSION_RETENTION`, and after a failed request or a
+  failed resume. A shutdown keeps them for the next start.
 - **Sweep interval.** Sessions are swept once a minute, or twice per
   `AGY_GW_SESSION_TTL` when that is shorter than two minutes.
 

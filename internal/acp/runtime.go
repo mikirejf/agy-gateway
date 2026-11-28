@@ -386,8 +386,15 @@ func (r *Runtime) NewWorkDir() (string, error) {
 	return os.MkdirTemp(r.opt.WorkDir, "s-")
 }
 
+// ownsWorkDir reports whether dir is a directory NewWorkDir could have made.
+// Paths come back from a session index on disk, so anything else is refused.
+func (r *Runtime) ownsWorkDir(dir string) bool {
+	dir = filepath.Clean(dir)
+	return filepath.Dir(dir) == filepath.Clean(r.opt.WorkDir) && strings.HasPrefix(filepath.Base(dir), "s-")
+}
+
 func (r *Runtime) removeWorkDir(dir string) {
-	if dir != "" && strings.HasPrefix(dir, r.opt.WorkDir) {
+	if r.ownsWorkDir(dir) {
 		_ = os.RemoveAll(dir)
 	}
 }
@@ -411,7 +418,12 @@ func (r *Runtime) RemoveWorkDir(dir string) { r.removeWorkDir(dir) }
 
 // EnsureWorkDir creates a session's working directory again when it is gone,
 // for example because the system cleared old temporary files.
-func (r *Runtime) EnsureWorkDir(dir string) error { return os.MkdirAll(dir, 0o700) }
+func (r *Runtime) EnsureWorkDir(dir string) error {
+	if !r.ownsWorkDir(dir) {
+		return fmt.Errorf("%q is not a session directory", dir)
+	}
+	return os.MkdirAll(dir, 0o700)
+}
 
 // PurgeSession deletes a session's stored conversation from the runtime
 // state directory. The session cannot be resumed afterwards.

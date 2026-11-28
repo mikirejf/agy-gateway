@@ -85,6 +85,7 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, version stri
 		MaxSessions:    cfg.MaxSessions,
 		ReplayBudget:   cfg.ReplayBudget,
 		MaxPromptBytes: promptCap(cfg),
+		IndexPath:      IndexPath(cfg),
 		Logger:         log.With(slog.String("component", "session")),
 	})
 	a.srv = server.New(server.Options{
@@ -186,16 +187,33 @@ func (a *App) prepareHarness(ctx context.Context, cmd string) string {
 	return path
 }
 
+// runtimeHome is the runtime's HOME: cfg.RuntimeHome, else the user's.
+func runtimeHome(cfg *config.Config) string {
+	if cfg.RuntimeHome != "" {
+		return cfg.RuntimeHome
+	}
+	home, _ := os.UserHomeDir()
+	return home
+}
+
 // GeminiDir is the runtime's ~/.gemini directory for cfg.
 func GeminiDir(cfg *config.Config) string {
-	home := cfg.RuntimeHome
-	if home == "" {
-		home, _ = os.UserHomeDir()
-	}
+	home := runtimeHome(cfg)
 	if home == "" {
 		return ""
 	}
 	return filepath.Join(home, ".gemini")
+}
+
+// IndexPath is the file in which the gateway keeps its sessions across a
+// restart, next to the runtime state it refers to. Empty when there is no
+// home.
+func IndexPath(cfg *config.Config) string {
+	home := runtimeHome(cfg)
+	if home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".local", "state", "agy-gateway", "sessions.json")
 }
 
 // Handler is the public OpenAI-compatible API.
@@ -221,9 +239,13 @@ func (a *App) Run(ctx context.Context) error {
 	case err = <-errc:
 	}
 	<-mgrDone
-	shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	// The tool calls still waiting were settled when the manager stopped, so
+	// what keeps a connection busy now is a runtime that is going away.
+	shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2*time.Second)
 	defer cancel()
-	_ = bridgeSrv.Shutdown(shutdown)
+	if bridgeSrv.Shutdown(shutdown) != nil {
+		_ = bridgeSrv.Close()
+	}
 	<-runtimeDone
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
