@@ -134,6 +134,9 @@ func TextContent(s string) Content {
 
 // Text concatenates the text parts.
 func (c Content) Text() string {
+	if len(c.Parts) == 1 && c.Parts[0].Type == "text" {
+		return c.Parts[0].Text
+	}
 	var b strings.Builder
 	for i, p := range c.Parts {
 		if p.Type == "text" {
