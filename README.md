@@ -96,12 +96,15 @@ first prompt. It keeps the newest messages within `AGY_GW_REPLAY_BUDGET`
 bytes and replaces older ones with `[N earlier messages omitted]`. A message
 longer than a quarter of the budget loses its middle (`[N bytes omitted]`)
 first, so one large message does not push out every older one. The runtime
-reads only about 191,500 bytes of one message, so the text of a prompt, replay
-included, never exceeds 188,000 bytes: the replay gets what the new input
-leaves, and an input that is over the limit by itself loses the middle of its
-largest text block. This is not an exact reproduction: images become `[image]` placeholders, and past tool
-calls become text. New tool calls after the replay still go through the
-native MCP bridge.
+reads only about 191,500 bytes of one message, so on the official harness the
+text of a prompt, replay included, never exceeds 188,000 bytes: the replay
+gets what the new input leaves, and an input that is over the limit by itself
+loses the middle of its largest text block. With
+`AGY_GW_HARNESS_PATCH_CMD` set, the patched harness reads whole messages, so
+nothing is capped and the replay is limited by `AGY_GW_REPLAY_BUDGET` alone.
+This is not an exact reproduction: images become `[image]` placeholders, and
+past tool calls become text. New tool calls after the replay still go through
+the native MCP bridge.
 
 ### Tool calls
 
@@ -341,7 +344,7 @@ them all with their defaults.
 | `AGY_GW_MAX_SESSIONS` | `64` | Maximum number of sessions. When full, the least recently used idle session is evicted. If none is idle, the request gets 429. |
 | `AGY_GW_TOOL_RESULT_TIMEOUT` | `170s` | How long a tool call waits for its result. Keep it below the runtime's 180 s MCP limit. |
 | `AGY_GW_REQUEST_TIMEOUT` | `15m` | Upper bound for one request. |
-| `AGY_GW_REPLAY_BUDGET` | `163840` | Bytes of transcript replayed into a replacement session. The replay shrinks further so the whole prompt stays under 188,000 bytes. |
+| `AGY_GW_REPLAY_BUDGET` | `163840` | Bytes of transcript replayed into a replacement session. On the official harness the replay shrinks further so the whole prompt stays under 188,000 bytes; with `AGY_GW_HARNESS_PATCH_CMD` set, this budget is the only limit. |
 | `AGY_GW_HARNESS_PATH` | empty | Use this `localharness_external` instead of the one next to the runtime. |
 | `AGY_GW_HARNESS_PATCH_CMD` | empty (off) | Patch a copy of the harness before starting; see [Optional: larger context window](#optional-larger-context-window). |
 | `AGY_GW_HARNESS_CACHE_DIR` | `$AGY_GW_RUNTIME_HOME/.cache/agy-gateway/harness` | Where patched copies are kept. |
@@ -503,6 +506,11 @@ How it works when `AGY_GW_HARNESS_PATCH_CMD` is set:
    The command is split on spaces, without shell quoting.
 3. It starts the runtime with `ANTIGRAVITY_HARNESS_PATH` pointing at the
    patched copy.
+
+With a patch command configured, the gateway no longer cuts prompts to 188,000
+bytes, since the patch lifts the runtime's cut of one message. If the patch
+fails and the gateway falls back to the official harness, the runtime cuts
+long messages again.
 
 The copy is cached under a hash of the original file and the command, so a
 restart reuses it. A runtime upgrade changes the hash and patches again.

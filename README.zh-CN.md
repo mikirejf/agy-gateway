@@ -63,7 +63,7 @@ client ──HTTP──▶ server ──▶ session.Manager ──ACP (stdio)─
 - **归属方。** 归属方是 API key 的哈希，如果请求带了 OpenAI `user` 字段，也一并计入。一个归属方永远匹配不到另一个归属方的会话。
 - **没有匹配。** 如果没有匹配的会话，例如 runtime 崩溃、会话被淘汰或客户端修改了历史，就新建一个 runtime 会话，并把之前的历史重放一次（见下文）。
 
-**历史重放。** 新的 runtime 会话对之前的对话一无所知，所以网关把之前的消息转成纯文本（`[user]: …`、`[assistant called tool …]`、`[result of tool …]: …`），包在 `<conversation>…</conversation>` 里，放在本次新输入前面，作为第一条 prompt 发出。它从最新的消息往前保留，总量不超过 `AGY_GW_REPLAY_BUDGET` 字节，更早的消息用 `[N earlier messages omitted]` 代替；超过预算四分之一的单条消息会先删去中间一段（`[N bytes omitted]`），免得一条大消息把所有更早的消息挤掉。runtime 对单条消息只读取约 191,500 字节，所以一条 prompt 的文本（含重放）不会超过 188,000 字节：重放只用新输入剩下的空间；新输入自己就超限时，会从最大的文本块中间删去一段。这不是原样还原：图片变成 `[image]` 占位，历史中的工具调用变成文字描述。重放之后的新工具调用仍然走原生 MCP 桥。
+**历史重放。** 新的 runtime 会话对之前的对话一无所知，所以网关把之前的消息转成纯文本（`[user]: …`、`[assistant called tool …]`、`[result of tool …]: …`），包在 `<conversation>…</conversation>` 里，放在本次新输入前面，作为第一条 prompt 发出。它从最新的消息往前保留，总量不超过 `AGY_GW_REPLAY_BUDGET` 字节，更早的消息用 `[N earlier messages omitted]` 代替；超过预算四分之一的单条消息会先删去中间一段（`[N bytes omitted]`），免得一条大消息把所有更早的消息挤掉。runtime 对单条消息只读取约 191,500 字节，所以在官方 harness 上，一条 prompt 的文本（含重放）不会超过 188,000 字节：重放只用新输入剩下的空间；新输入自己就超限时，会从最大的文本块中间删去一段。设置了 `AGY_GW_HARNESS_PATCH_CMD` 时，打过补丁的 harness 会读取完整的消息，所以不再限制长度，重放只受 `AGY_GW_REPLAY_BUDGET` 约束。这不是原样还原：图片变成 `[image]` 占位，历史中的工具调用变成文字描述。重放之后的新工具调用仍然走原生 MCP 桥。
 
 ### 工具调用
 
@@ -213,7 +213,7 @@ docker build -t agy-gateway .
 | `AGY_GW_MAX_SESSIONS` | `64` | 最大会话数。满了之后淘汰最久未使用的空闲会话；没有空闲会话时请求返回 429。 |
 | `AGY_GW_TOOL_RESULT_TIMEOUT` | `170s` | 工具调用等待结果的时长。要小于 runtime 的 180 秒 MCP 上限。 |
 | `AGY_GW_REQUEST_TIMEOUT` | `15m` | 单个请求的时长上限。 |
-| `AGY_GW_REPLAY_BUDGET` | `163840` | 重放到新会话中的历史字节数上限。重放还会进一步缩小，使整条 prompt 的文本不超过 188,000 字节。 |
+| `AGY_GW_REPLAY_BUDGET` | `163840` | 重放到新会话中的历史字节数上限。在官方 harness 上，重放还会进一步缩小，使整条 prompt 的文本不超过 188,000 字节；设置了 `AGY_GW_HARNESS_PATCH_CMD` 时，只受这个上限约束。 |
 | `AGY_GW_HARNESS_PATH` | 空 | 使用指定的 `localharness_external`，而不是 runtime 旁边的那个。 |
 | `AGY_GW_HARNESS_PATCH_CMD` | 空（关闭） | 启动前给 harness 副本打补丁，见 [可选：更大的上下文窗口](#可选更大的上下文窗口)。 |
 | `AGY_GW_HARNESS_CACHE_DIR` | `$AGY_GW_RUNTIME_HOME/.cache/agy-gateway/harness` | 补丁副本的缓存目录。 |
@@ -332,6 +332,8 @@ Retry-After: 9000
 1. 网关把官方的 `localharness_external`（或 `AGY_GW_HARNESS_PATH` 指定的文件）复制到 `AGY_GW_HARNESS_CACHE_DIR`。原文件永远不会被写入，所以只读挂载没有问题。
 2. 运行该命令，副本路径作为最后一个参数追加。命令按空格拆分，不做 shell 引号解析。
 3. 启动 runtime，并用 `ANTIGRAVITY_HARNESS_PATH` 指向打过补丁的副本。
+
+配置了补丁命令后，网关不再把 prompt 限制在 188,000 字节以内，因为补丁去掉了 runtime 对单条消息的截断。如果补丁失败、网关回退到官方 harness，runtime 又会截断过长的消息。
 
 副本按原文件和命令的哈希缓存，重启时直接复用。runtime 升级后哈希变化，会重新打补丁。
 

@@ -210,11 +210,12 @@ func promptBlocks(msgs []openai.Message, names map[string]string) []sdk.ContentB
 	return blocks
 }
 
-// maxPromptBytes caps the text of one prompt, all its text blocks together.
-// agy 1.5.18 keeps about 191,500 bytes of one user message and replaces the
-// rest with "<truncated N bytes>", so whatever comes last is what gets lost.
-// Image data does not count.
-const maxPromptBytes = 188_000
+// OfficialPromptCap is the cap on the text of one prompt, all its text
+// blocks together, for the official harness. agy 1.5.18 keeps about 191,500
+// bytes of one user message and replaces the rest with "<truncated N
+// bytes>", so whatever comes last is what gets lost. Image data does not
+// count. The optional harness patch lifts that cut.
+const OfficialPromptCap = 188_000
 
 // The text around a replayed transcript.
 const (
@@ -234,8 +235,9 @@ func textBytes(blocks []sdk.ContentBlock) int {
 
 // fitText cuts the middle out of the largest text block, again and again,
 // until the text of blocks is at most limit bytes. Blocks that are not cut,
-// such as the user's trailing question, stay whole.
-func fitText(blocks []sdk.ContentBlock, limit int) []sdk.ContentBlock {
+// such as the user's trailing question, stay whole. perMessage is the
+// runtime's cut that the marker names.
+func fitText(blocks []sdk.ContentBlock, limit, perMessage int) []sdk.ContentBlock {
 	blocks = slices.Clone(blocks)
 	for {
 		total, big := 0, -1
@@ -253,7 +255,7 @@ func fitText(blocks []sdk.ContentBlock, limit int) []sdk.ContentBlock {
 		}
 		text := blocks[big].Text.Text
 		blocks[big] = sdk.TextBlock(cutMiddle(text, len(text)-(total-limit), func(n int) string {
-			return fmt.Sprintf("\n[the gateway cut %d bytes here: the runtime reads at most %d bytes per message]\n", n, maxPromptBytes)
+			return fmt.Sprintf("\n[the gateway cut %d bytes here: the runtime reads at most %d bytes per message]\n", n, perMessage)
 		}))
 	}
 }

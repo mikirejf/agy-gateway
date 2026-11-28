@@ -1983,6 +1983,35 @@ func TestHugeFirstMessageSendsNoReplay(t *testing.T) {
 	}
 }
 
+// TestPatchedHarnessDoesNotCapPrompts: the harness patch lifts the runtime's
+// cut of one message, so the input stays whole and the replay is limited by
+// the replay budget alone.
+func TestPatchedHarnessDoesNotCapPrompts(t *testing.T) {
+	const budget = 100_000
+	e := newEnv(t, func(c *config.Config) {
+		c.HarnessPatchCmd = []string{"patch"}
+		c.ReplayBudget = budget
+	})
+	e.agent.OnPrompt(func(t *acptest.Turn) (sdk.StopReason, error) { return sdk.StopReasonEndTurn, t.Say("ok") })
+	filler := strings.Repeat("0123456789abcde\n", 1024)
+	msgs := []any{user("first")}
+	for range 20 {
+		msgs = append(msgs, map[string]any{"role": "assistant", "content": "ok"}, user(filler))
+	}
+	input := "START-" + strings.Repeat("x", 300_000) + "-QUESTION-AT-THE-END"
+	msgs = append(msgs, map[string]any{"role": "assistant", "content": "ok"}, user(input))
+	if status, reply := e.chat(map[string]any{"model": "mock-1", "messages": msgs}); status != 200 {
+		t.Fatalf("%d %v", status, reply)
+	}
+	p := promptText(e.agent.PromptsOf(e.agent.Sessions()[0])[0])
+	if !strings.Contains(p, input) || strings.Contains(p, "[the gateway cut ") {
+		t.Fatalf("the input was cut: %d bytes", len(p))
+	}
+	if replay := len(p) - len(input); replay > budget+1000 || replay < budget/2 || !strings.Contains(p, "earlier messages omitted]") {
+		t.Fatalf("the replay should fill the budget of %d bytes and no more: %d bytes", budget, replay)
+	}
+}
+
 // TestShutdownPurgesClosedSessions: the gateway exits only after it has
 // deleted the runtime's files of the sessions it closed.
 func TestShutdownPurgesClosedSessions(t *testing.T) {

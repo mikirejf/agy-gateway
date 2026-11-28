@@ -144,8 +144,8 @@ func TestFitTextCutsTheLargestBlock(t *testing.T) {
 		sdk.TextBlock(jsonInstruction),
 		sdk.TextBlock("QUESTION"),
 	}
-	got := fitText(blocks, maxPromptBytes-5000)
-	if n := textBytes(got); n > maxPromptBytes-5000 {
+	got := fitText(blocks, OfficialPromptCap-5000, OfficialPromptCap)
+	if n := textBytes(got); n > OfficialPromptCap-5000 {
 		t.Fatalf("text is %d bytes, over the limit", n)
 	}
 	if len(got) != len(blocks) || got[1].Image == nil || len(got[1].Image.Data) != 400_000 {
@@ -162,7 +162,7 @@ func TestFitTextCutsTheLargestBlock(t *testing.T) {
 	if !utf8.ValidString(cut) {
 		t.Fatal("a cut split a character")
 	}
-	if untouched := fitText(blocks, textBytes(blocks)); textBytes(untouched) != textBytes(blocks) {
+	if untouched := fitText(blocks, textBytes(blocks), OfficialPromptCap); textBytes(untouched) != textBytes(blocks) {
 		t.Fatal("text under the limit was cut")
 	}
 }
@@ -172,7 +172,7 @@ func TestFitTextCutsRepeatedlyWhenOneBlockIsNotEnough(t *testing.T) {
 	for range 6 {
 		blocks = append(blocks, sdk.TextBlock(strings.Repeat("x", 100)))
 	}
-	got := fitText(blocks, 150)
+	got := fitText(blocks, 150, OfficialPromptCap)
 	if n := textBytes(got); n > 150 {
 		t.Fatalf("text is %d bytes, over the limit", n)
 	}

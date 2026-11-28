@@ -75,14 +75,15 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, version stri
 		OnRestart:    func(err error) { a.Sessions.RuntimeRestarted(err) },
 	})
 	a.Sessions = session.NewManager(ctx, session.Options{
-		Runtime:       a.Runtime,
-		Bridge:        a.Bridge,
-		BridgeURL:     func() string { return a.bridgeURL },
-		MCPServerName: cfg.MCPServerName,
-		TTL:           cfg.SessionTTL,
-		MaxSessions:   cfg.MaxSessions,
-		ReplayBudget:  cfg.ReplayBudget,
-		Logger:        log.With(slog.String("component", "session")),
+		Runtime:        a.Runtime,
+		Bridge:         a.Bridge,
+		BridgeURL:      func() string { return a.bridgeURL },
+		MCPServerName:  cfg.MCPServerName,
+		TTL:            cfg.SessionTTL,
+		MaxSessions:    cfg.MaxSessions,
+		ReplayBudget:   cfg.ReplayBudget,
+		MaxPromptBytes: promptCap(cfg),
+		Logger:         log.With(slog.String("component", "session")),
 	})
 	a.srv = server.New(server.Options{
 		APIKeys:           cfg.APIKeys,
@@ -93,6 +94,15 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, version stri
 		Logger:            log.With(slog.String("component", "http")),
 	}, a.Runtime, a.Sessions)
 	return a, nil
+}
+
+// promptCap is the cap on the text of one prompt: the official harness cuts
+// a user message, the patched one does not.
+func promptCap(cfg *config.Config) int {
+	if len(cfg.HarnessPatchCmd) > 0 {
+		return 0
+	}
+	return session.OfficialPromptCap
 }
 
 // starter runs the configured runtime. The first start downloads the

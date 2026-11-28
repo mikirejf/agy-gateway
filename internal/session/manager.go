@@ -35,8 +35,11 @@ type Options struct {
 	TTL           time.Duration
 	MaxSessions   int
 	ReplayBudget  int
-	SweepInterval time.Duration
-	Logger        *slog.Logger
+	// MaxPromptBytes caps the text of one prompt, replay included; 0 means no
+	// cap. The official harness cuts a user message at about 191,500 bytes.
+	MaxPromptBytes int
+	SweepInterval  time.Duration
+	Logger         *slog.Logger
 }
 
 // Manager owns all sessions of one runtime.
@@ -647,17 +650,22 @@ func (m *Manager) serve(ctx context.Context, s *Session, rq *Request, start int,
 		m.log.Info("the client retried an empty reply; continuing the session", logSession(s.id))
 		blocks = append(blocks, sdk.TextBlock(retryNote))
 	}
-	// The runtime cuts a message at its end, where the new input is, so the
-	// replay gets what the input leaves and the input is cut only when it
+	// A capping runtime cuts a message at its end, where the new input is, so
+	// the replay gets what the input leaves and the input is cut only when it
 	// alone is too big. The room reserves the note that omits older messages.
+	limit := m.opt.MaxPromptBytes
 	var replay string
 	if fresh && start > 0 {
-		wrapper := len(replayHead) + len(replayTail) + len(omittedNote(start)) + 1
-		room := maxPromptBytes - textBytes(blocks) - wrapper
-		if rq.JSONObject {
-			room -= len(jsonInstruction)
+		budget := m.opt.ReplayBudget
+		if limit > 0 {
+			wrapper := len(replayHead) + len(replayTail) + len(omittedNote(start)) + 1
+			room := limit - textBytes(blocks) - wrapper
+			if rq.JSONObject {
+				room -= len(jsonInstruction)
+			}
+			budget = min(budget, room)
 		}
-		if text := transcript(rq.Messages[:start], min(m.opt.ReplayBudget, room)); text != "" {
+		if text := transcript(rq.Messages[:start], budget); text != "" {
 			replay = replayHead + text + replayTail
 		}
 	}
@@ -667,7 +675,9 @@ func (m *Manager) serve(ctx context.Context, s *Session, rq *Request, start int,
 	if rq.JSONObject {
 		blocks = append(blocks, sdk.TextBlock(jsonInstruction))
 	}
-	blocks = fitText(blocks, maxPromptBytes-len(replay))
+	if limit > 0 {
+		blocks = fitText(blocks, limit-len(replay), limit)
+	}
 	if replay != "" {
 		blocks = append([]sdk.ContentBlock{sdk.TextBlock(replay)}, blocks...)
 	}

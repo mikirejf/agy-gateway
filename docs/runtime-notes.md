@@ -119,9 +119,13 @@ session `list`/`resume`/`additionalDirectories`, `auth.logout`,
   question and may spend many internal steps: one such turn reported 818K
   prompt tokens.
 - agy 1.5.18 keeps about 191,500 bytes of one user message and replaces the
-  rest with `<truncated N bytes>`, whatever the context window. The gateway
-  keeps the text of each prompt under 188,000 bytes, cutting the middle of
-  the largest text block when needed.
+  rest with `<truncated N bytes>`, whatever the context window. On the
+  official harness the gateway keeps the text of each prompt under 188,000
+  bytes, cutting the middle of the largest text block when needed. The
+  optional harness patch (`AGY_GW_HARNESS_PATCH_CMD`) lifts this input cut,
+  so with it configured the gateway sets no cap and the replay is limited by
+  `AGY_GW_REPLAY_BUDGET` alone. If the patch fails and the gateway falls back
+  to the official harness, the cut applies again while the cap stays off.
 
 ## Built-in system prompt
 
