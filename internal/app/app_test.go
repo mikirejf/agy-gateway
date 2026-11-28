@@ -40,6 +40,7 @@ type env struct {
 	url   string
 	stop  func() // shuts the gateway down and waits until Run returns
 	home  string // AGY_GW_RUNTIME_HOME
+	work  string // AGY_GW_WORKDIR
 }
 
 func newEnv(t *testing.T, mutate func(*config.Config)) *env {
@@ -75,6 +76,7 @@ func startEnv(t *testing.T, mutate func(*config.Config), agent *acptest.Agent) *
 		level = slog.LevelDebug
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
+	agent.SetHome(cfg.RuntimeHome)
 	ctx, cancel := context.WithCancel(context.Background())
 	a, err := app.New(ctx, cfg, log, "test", agent.Starter())
 	if err != nil {
@@ -89,7 +91,35 @@ func startEnv(t *testing.T, mutate func(*config.Config), agent *acptest.Agent) *
 		<-done
 	})
 	t.Cleanup(stop)
-	return &env{t: t, agent: agent, app: a, url: srv.URL, stop: stop, home: cfg.RuntimeHome}
+	return &env{t: t, agent: agent, app: a, url: srv.URL, stop: stop, home: cfg.RuntimeHome, work: cfg.WorkDir}
+}
+
+// stateFile is where the fake runtime keeps a session's conversation.
+func (e *env) stateFile(id string) string {
+	return filepath.Join(e.home, ".gemini", "antigravity-cli", "conversations", id+".db")
+}
+
+// workDirs lists the per-session working directories.
+func (e *env) workDirs() []string {
+	e.t.Helper()
+	entries, err := os.ReadDir(e.work)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	var dirs []string
+	for _, d := range entries {
+		dirs = append(dirs, filepath.Join(e.work, d.Name()))
+	}
+	return dirs
+}
+
+// created counts the sessions the gateway made in the runtime, not the one
+// that model discovery makes.
+func (e *env) created() int { return e.agent.Created() - 1 }
+
+func exists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
 }
 
 func (e *env) waitReady() {
@@ -1607,8 +1637,9 @@ func TestRenamedCallIDsOfIdenticalChats(t *testing.T) {
 }
 
 // TestEvictedChatDoesNotJoinItsTwin: two identical chats wait on a tool call
-// and the first is evicted. Its follow-up echoes ids this gateway issued, so
-// it must get a fresh session and not land in the twin's waiting turn.
+// and the first is evicted (parked). Its follow-up echoes ids this gateway
+// issued, so it must resume its own session and not land in the twin's
+// waiting turn.
 func TestEvictedChatDoesNotJoinItsTwin(t *testing.T) {
 	e := newEnv(t, func(c *config.Config) { c.MaxSessions = 2 })
 	e.agent.OnPrompt(func(t *acptest.Turn) (sdk.StopReason, error) {
@@ -1653,6 +1684,9 @@ func TestEvictedChatDoesNotJoinItsTwin(t *testing.T) {
 	}
 	if n := len(e.agent.PromptsOf(ids[1])); n != 1 {
 		t.Fatalf("the twin's session received the follow-up: %d prompts", n)
+	}
+	if !slices.Equal(e.agent.Resumed(), ids[:1]) {
+		t.Fatalf("the evicted chat must resume its own session: resumed %v, want %v", e.agent.Resumed(), ids[:1])
 	}
 
 	bID := as[string](t, toolCalls(t, b1)[0]["id"])

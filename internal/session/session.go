@@ -98,6 +98,11 @@ type Session struct {
 	busy        bool
 	closed      bool
 	needsResume bool
+	// parked sessions are closed in the runtime but keep their files, work
+	// dir and tenant; they match requests like live ones, and a request
+	// resumes them. They do not count toward MaxSessions.
+	parked      bool
+	parkDone    chan struct{} // closes when the runtime has been told to close a session being parked
 	lastUsed    time.Time
 	history     []string // message fingerprints the runtime has seen
 	lastCalls   []string // ids of the tool calls in the last response, in order

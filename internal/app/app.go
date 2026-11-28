@@ -80,6 +80,8 @@ func New(ctx context.Context, cfg *config.Config, log *slog.Logger, version stri
 		BridgeURL:      func() string { return a.bridgeURL },
 		MCPServerName:  cfg.MCPServerName,
 		TTL:            cfg.SessionTTL,
+		Retention:      cfg.SessionRetention,
+		SweepInterval:  min(time.Minute, cfg.SessionTTL/2),
 		MaxSessions:    cfg.MaxSessions,
 		ReplayBudget:   cfg.ReplayBudget,
 		MaxPromptBytes: promptCap(cfg),

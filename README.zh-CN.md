@@ -33,7 +33,7 @@
 - **原生工具调用。** 客户端定义的工具会变成原生 MCP 工具，由 runtime 通过本机回环地址上的 MCP server 调用。网关不在 prompt 里描述工具，也不从模型输出的文本中解析工具调用。
 - **对客户端无状态。** 网关根据请求本身找到对应的 runtime 会话，客户端不需要自定义 header、cookie 或会话 ID。
 - **流式输出与用量。** 支持 SSE 流式输出、`reasoning_content`，以及 runtime 报告的真实 token 用量。
-- **故障恢复。** runtime 崩溃后会退避重启，空闲会话会被恢复。
+- **故障恢复。** runtime 崩溃后会退避重启，空闲会话会被恢复。空闲会话会被挂起，下一个请求用 `session/resume` 重新打开它，不需要重放历史。
 - **一个实例一个账号。** 每个实例运行一个 runtime 进程，对应一个 Google 账号。两个账号就运行两个实例。
 
 兼容性只以测试覆盖到的部分为准，见 [API 兼容性](#api-兼容性) 和 [限制](#限制)。
@@ -61,7 +61,9 @@ client ──HTTP──▶ server ──▶ session.Manager ──ACP (stdio)─
 网关为每个会话保存一份指纹：归属方、模型、工具定义的哈希，以及已经见过的消息。如果新请求的消息以这段对话开头、只在末尾追加了新消息，就匹配到该会话。只有新增的部分会发给 runtime，历史不会重复发送。
 
 - **归属方。** 归属方是 API key 的哈希，如果请求带了 OpenAI `user` 字段，也一并计入。一个归属方永远匹配不到另一个归属方的会话。
-- **没有匹配。** 如果没有匹配的会话，例如 runtime 崩溃、会话被淘汰或客户端修改了历史，就新建一个 runtime 会话，并把之前的历史重放一次（见下文）。
+- **没有匹配。** 如果没有匹配的会话，例如崩溃时丢失了进行中的那一轮、客户端修改了历史或会话文件被删除，就新建一个 runtime 会话，并把之前的历史重放一次（见下文）。
+
+**挂起的会话。** 空闲超过 `AGY_GW_SESSION_TTL` 的会话会被挂起：网关发送 `session/close`，但保留 runtime 的对话文件、会话的工作目录和它的工具 server，请求仍然可以匹配到它。下一个匹配的请求用 ACP `session/resume` 重新打开它，模型保留完整上下文，只发送新输入，不需要重放。挂起的会话不计入 `AGY_GW_MAX_SESSIONS`；网关满了之后，会挂起最久未使用的空闲会话来腾出位置。挂起的会话在 `AGY_GW_SESSION_RETENTION` 内没有被使用，就会连同文件一起删除。如果 runtime 无法恢复某个会话（例如文件已丢失），网关会删除它，并用新会话加重放来处理这个请求，客户端看不到错误。一个挂起的会话在磁盘上约占 1 MB。
 
 **历史重放。** 新的 runtime 会话对之前的对话一无所知，所以网关把之前的消息转成纯文本（`[user]: …`、`[assistant called tool …]`、`[result of tool …]: …`），包在 `<conversation>…</conversation>` 里，放在本次新输入前面，作为第一条 prompt 发出。它从最新的消息往前保留，总量不超过 `AGY_GW_REPLAY_BUDGET` 字节，更早的消息用 `[N earlier messages omitted]` 代替；超过预算四分之一的单条消息会先删去中间一段（`[N bytes omitted]`），免得一条大消息把所有更早的消息挤掉。runtime 对单条消息只读取约 191,500 字节，所以在官方 harness 上，一条 prompt 的文本（含重放）不会超过 188,000 字节：重放只用新输入剩下的空间；新输入自己就超限时，会从最大的文本块中间删去一段。设置了 `AGY_GW_HARNESS_PATCH_CMD` 时，打过补丁的 harness 会读取完整的消息，所以不再限制长度，重放只受 `AGY_GW_REPLAY_BUDGET` 约束。这不是原样还原：图片变成 `[image]` 占位，历史中的工具调用变成文字描述。重放之后的新工具调用仍然走原生 MCP 桥。
 
@@ -209,8 +211,9 @@ docker build -t agy-gateway .
 | `AGY_GW_WORKDIR` | `/tmp/agy-gateway` | 每个会话的空工作目录所在的父目录。 |
 | `AGY_GW_BRIDGE_LISTEN` | `127.0.0.1:0` | 回环 MCP 桥的地址。 |
 | `AGY_GW_MCP_SERVER_NAME` | `client` | 模型看到的工具名为 `<name>_<tool>`。 |
-| `AGY_GW_SESSION_TTL` | `30m` | 会话空闲多久后被清理。 |
-| `AGY_GW_MAX_SESSIONS` | `64` | 最大会话数。满了之后淘汰最久未使用的空闲会话；没有空闲会话时请求返回 429。 |
+| `AGY_GW_SESSION_TTL` | `30m` | 会话空闲多久后被挂起：在 runtime 中关闭，文件保留，下一个请求会恢复它。 |
+| `AGY_GW_SESSION_RETENTION` | `168h` | 挂起的会话在最后一次使用后保留多久可恢复，之后清理任务会删除它的文件。不能短于 `AGY_GW_SESSION_TTL`。 |
+| `AGY_GW_MAX_SESSIONS` | `64` | 最大活跃会话数，挂起的会话不计入。满了之后挂起最久未使用的空闲会话；没有空闲会话时请求返回 429。 |
 | `AGY_GW_TOOL_RESULT_TIMEOUT` | `170s` | 工具调用等待结果的时长。要小于 runtime 的 180 秒 MCP 上限。 |
 | `AGY_GW_REQUEST_TIMEOUT` | `15m` | 单个请求的时长上限。 |
 | `AGY_GW_REPLAY_BUDGET` | `163840` | 重放到新会话中的历史字节数上限。在官方 harness 上，重放还会进一步缩小，使整条 prompt 的文本不超过 188,000 字节；设置了 `AGY_GW_HARNESS_PATCH_CMD` 时，只受这个上限约束。 |
@@ -367,8 +370,8 @@ AGY_GW_HARNESS_PATCH_CMD="python3 /opt/agy-patch/agy-limit-patch.py --dsh /opt/a
 - **采样参数。** 采样参数和强制工具选择无法传给 runtime。
 - **修改过的历史。** 客户端修改或截断过的历史无法应用到已有会话，会新建会话并重放历史，这不是原样还原。
 - **崩溃恢复。** runtime 崩溃后，空闲会话通过 ACP `session/resume` 恢复。进行中的那一轮会丢失，客户端收到错误，重试时会重放历史。
-- **关闭会话。** `session/close` 尽力而为；之后网关会自行删除该会话的对话文件，关闭网关时也一样。
-- **清理间隔。** 每分钟清理一次过期会话。
+- **关闭会话。** `session/close` 尽力而为，并保留会话的对话文件。网关彻底关闭会话时才会自行删除这些文件：超过 `AGY_GW_SESSION_RETENTION`、请求失败或恢复失败之后，以及关闭网关时。
+- **清理间隔。** 每分钟清理一次；`AGY_GW_SESSION_TTL` 短于两分钟时，每个 TTL 清理两次。
 
 ## 开发
 

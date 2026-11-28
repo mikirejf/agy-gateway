@@ -31,7 +31,7 @@ func TestPurgeRemovesClosedSessionFromBothStateLayouts(t *testing.T) {
 			}
 		}
 	}
-	New(Options{GeminiDir: dir}).purge(id)
+	New(Options{GeminiDir: dir}).PurgeSession(id)
 	for _, state := range []string{"antigravity-acp", "antigravity-cli"} {
 		for _, p := range []string{
 			filepath.Join(state, "conversations", id+".db"),

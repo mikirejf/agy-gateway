@@ -14,6 +14,8 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -30,6 +32,11 @@ import (
 type PromptFunc func(t *Turn) (sdk.StopReason, error)
 
 // Agent is a fake ACP runtime. Set Prompt before the gateway sends prompts.
+//
+// Like the real runtime it keeps a session's state after session/close and
+// after its process ends, until the session's conversation files are
+// deleted: session/resume works for any session whose file is still there.
+// SetHome says where those files are.
 type Agent struct {
 	mu       sync.Mutex
 	prompt   PromptFunc
@@ -37,6 +44,7 @@ type Agent struct {
 	kill     func()
 	starts   int
 	nextID   int
+	home     string // the runtime's HOME, "" keeps sessions in memory only
 	sessions map[string]*Session
 	closed   []string
 	resumed  []string
@@ -56,6 +64,7 @@ type Session struct {
 	Prompts    [][]sdk.ContentBlock
 
 	servers []sdk.McpServer
+	open    bool
 	cancel  context.CancelFunc
 	mcp     *mcp.ClientSession
 }
@@ -67,6 +76,23 @@ func New() *Agent {
 		return sdk.StopReasonEndTurn, t.Say("ok")
 	}
 	return a
+}
+
+// SetHome sets the runtime's HOME. A session's conversation file is then
+// <home>/.gemini/antigravity-cli/conversations/<id>.db, where the gateway
+// deletes it when it purges the session, and session/resume fails without it.
+func (a *Agent) SetHome(home string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.home = home
+}
+
+// stateFile is where the session's conversation is kept; "" without a home.
+func (a *Agent) stateFile(id string) string {
+	if a.home == "" {
+		return ""
+	}
+	return filepath.Join(a.home, ".gemini", "antigravity-cli", "conversations", id+".db")
 }
 
 // OnPrompt replaces the turn script.
@@ -97,6 +123,11 @@ func (a *Agent) Starter() acp.Starter {
 		a.mu.Lock()
 		a.conn, a.kill, a.authURLs = conn, kill, authURLs
 		a.starts++
+		// A new process holds no session open.
+		for _, s := range a.sessions {
+			s.open = false
+			s.mcp = nil
+		}
 		a.mu.Unlock()
 		return &acp.Process{Stdin: clientW, Stdout: clientR, Done: done, Kill: kill, AuthURLs: authURLs}, nil
 	}
@@ -119,7 +150,7 @@ func (a *Agent) Starts() int {
 	return a.starts
 }
 
-// Session returns a session by id.
+// Session returns a session by id, open or closed.
 func (a *Agent) Session(id string) *Session {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -131,8 +162,10 @@ func (a *Agent) Sessions() []string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	var ids []string
-	for id := range a.sessions {
-		ids = append(ids, id)
+	for id, s := range a.sessions {
+		if s.open {
+			ids = append(ids, id)
+		}
 	}
 	// Creation order: "sess-N" with N increasing.
 	slices.SortFunc(ids, func(x, y string) int { return cmp.Or(cmp.Compare(len(x), len(y)), strings.Compare(x, y)) })
@@ -146,11 +179,30 @@ func (a *Agent) Closed() []string {
 	return append([]string(nil), a.closed...)
 }
 
+// Created counts the sessions made by session/new, the one model discovery
+// makes included.
+func (a *Agent) Created() int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.nextID
+}
+
 // Resumed returns the ids passed to session/resume.
 func (a *Agent) Resumed() []string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return append([]string(nil), a.resumed...)
+}
+
+// ServersOf returns the MCP servers a session was last given, by session/new
+// or session/resume.
+func (a *Agent) ServersOf(id string) []sdk.McpServer {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if s := a.sessions[id]; s != nil {
+		return append([]sdk.McpServer(nil), s.servers...)
+	}
+	return nil
 }
 
 // PromptsOf returns a copy of the prompts a session received.
@@ -273,9 +325,17 @@ func (a *Agent) NewSession(_ context.Context, p sdk.NewSessionRequest) (sdk.NewS
 	}
 	a.nextID++
 	id := fmt.Sprintf("sess-%d", a.nextID)
-	s := &Session{ID: id, servers: p.McpServers}
+	s := &Session{ID: id, servers: p.McpServers, open: true}
 	if sys, ok := dig(p.Meta, "antigravity", "systemPrompt", "append").(string); ok {
 		s.SystemText = sys
+	}
+	if f := a.stateFile(id); f != "" {
+		if err := os.MkdirAll(filepath.Dir(f), 0o700); err != nil {
+			return sdk.NewSessionResponse{}, err
+		}
+		if err := os.WriteFile(f, []byte("conversation"), 0o600); err != nil {
+			return sdk.NewSessionResponse{}, err
+		}
 	}
 	a.sessions[id] = s
 	return sdk.NewSessionResponse{
@@ -293,21 +353,36 @@ func (a *Agent) ResumeSession(_ context.Context, p sdk.ResumeSessionRequest) (sd
 	if s == nil {
 		return sdk.ResumeSessionResponse{}, sdk.NewInvalidParams(map[string]any{"error": "unknown session"})
 	}
+	if f := a.stateFile(s.ID); f != "" {
+		if _, err := os.Stat(f); err != nil {
+			return sdk.ResumeSessionResponse{}, sdk.NewInvalidParams(map[string]any{"error": "no stored conversation"})
+		}
+	}
+	if st, err := os.Stat(p.Cwd); err != nil || !st.IsDir() {
+		return sdk.ResumeSessionResponse{}, sdk.NewInvalidParams(map[string]any{"error": "cwd does not exist"})
+	}
 	a.resumed = append(a.resumed, s.ID)
 	s.servers = p.McpServers
-	s.mcp = nil // the old MCP connection belonged to the dead process
+	s.open = true
+	s.Model, s.Level = "", "" // the runtime starts a resumed session on its defaults
+	if s.mcp != nil {
+		_ = s.mcp.Close()
+	}
+	s.mcp = nil // the old MCP connection belonged to the process or the closed session
 	return sdk.ResumeSessionResponse{ConfigOptions: configOptions()}, nil
 }
 
-// CloseSession implements sdk.Agent.
+// CloseSession implements sdk.Agent. The session's state stays, so it can
+// be resumed.
 func (a *Agent) CloseSession(_ context.Context, p sdk.CloseSessionRequest) (sdk.CloseSessionResponse, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if s := a.sessions[string(p.SessionId)]; s != nil {
 		if s.mcp != nil {
 			_ = s.mcp.Close()
+			s.mcp = nil
 		}
-		delete(a.sessions, s.ID)
+		s.open = false
 	}
 	a.closed = append(a.closed, string(p.SessionId))
 	return sdk.CloseSessionResponse{}, nil
@@ -322,7 +397,7 @@ func (a *Agent) SetSessionConfigOption(_ context.Context, p sdk.SetSessionConfig
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	s := a.sessions[string(v.SessionId)]
-	if s == nil {
+	if s == nil || !s.open {
 		return sdk.SetSessionConfigOptionResponse{}, sdk.NewInvalidParams(map[string]any{"error": "unknown session"})
 	}
 	switch v.ConfigId {
@@ -348,7 +423,7 @@ func (a *Agent) Cancel(_ context.Context, p sdk.CancelNotification) error {
 func (a *Agent) Prompt(ctx context.Context, p sdk.PromptRequest) (sdk.PromptResponse, error) {
 	a.mu.Lock()
 	s := a.sessions[string(p.SessionId)]
-	if s == nil {
+	if s == nil || !s.open {
 		a.mu.Unlock()
 		return sdk.PromptResponse{}, sdk.NewInvalidParams(map[string]any{"error": "unknown session"})
 	}

@@ -49,7 +49,8 @@ Antigravity account, including function calling and streaming.
 - **Streaming and usage.** SSE streaming, `reasoning_content`, and real token
   usage reported by the runtime.
 - **Recovery.** The runtime is restarted with backoff after a crash, and idle
-  sessions resume.
+  sessions resume. Idle sessions are parked and resumed on their next request,
+  without a replay.
 - **One account per instance.** One runtime process, and so one Google
   account, per instance. For two accounts, run two instances.
 
@@ -84,9 +85,23 @@ twice.
 
 - **Owner.** The owner is a hash of the API key, plus the OpenAI `user` field
   when present. One owner can never match another owner's session.
-- **No match.** If no session matches, for example after a crash, an
-  eviction, or an edited history, a new runtime session starts and the
-  earlier transcript is replayed once (see below).
+- **No match.** If no session matches, for example after a crash that lost a
+  turn, an edited history, or deleted session files, a new runtime session
+  starts and the earlier transcript is replayed once (see below).
+
+**Parked sessions.** A session idle for `AGY_GW_SESSION_TTL` is parked: the
+gateway sends `session/close` but keeps the runtime's conversation files, the
+session's working directory and its tool server, and the session still
+matches requests as before. The next matching request reopens it with ACP
+`session/resume`, so the model keeps its whole context and only the new input
+is sent, with no replay. Parked sessions do not count toward
+`AGY_GW_MAX_SESSIONS`; when the gateway is full, the least recently used idle
+session is parked to make room. A parked session unused for
+`AGY_GW_SESSION_RETENTION` is deleted with its files. If the runtime cannot
+resume a session, for example because its files are gone after a restart
+(a runtime that already opened a session keeps it in memory), the gateway deletes
+it and serves the request from a new session with a replay; the client sees
+no error. A parked session takes about 1 MB on disk.
 
 **Transcript replay.** A new runtime session knows nothing of the
 conversation, so the gateway renders the earlier messages as plain text
@@ -340,8 +355,9 @@ them all with their defaults.
 | `AGY_GW_WORKDIR` | `/tmp/agy-gateway` | Parent of the empty per-session working directories. |
 | `AGY_GW_BRIDGE_LISTEN` | `127.0.0.1:0` | Loopback MCP bridge. |
 | `AGY_GW_MCP_SERVER_NAME` | `client` | The model sees tools as `<name>_<tool>`. |
-| `AGY_GW_SESSION_TTL` | `30m` | Idle time before a session is swept. |
-| `AGY_GW_MAX_SESSIONS` | `64` | Maximum number of sessions. When full, the least recently used idle session is evicted. If none is idle, the request gets 429. |
+| `AGY_GW_SESSION_TTL` | `30m` | Idle time before a session is parked: closed in the runtime, with its files kept so the next request resumes it. |
+| `AGY_GW_SESSION_RETENTION` | `168h` | How long a parked session stays resumable after its last use. After that the sweep deletes its files. Must not be shorter than `AGY_GW_SESSION_TTL`. |
+| `AGY_GW_MAX_SESSIONS` | `64` | Maximum number of live sessions; parked ones do not count. When full, the least recently used idle session is parked. If none is idle, the request gets 429. |
 | `AGY_GW_TOOL_RESULT_TIMEOUT` | `170s` | How long a tool call waits for its result. Keep it below the runtime's 180 s MCP limit. |
 | `AGY_GW_REQUEST_TIMEOUT` | `15m` | Upper bound for one request. |
 | `AGY_GW_REPLAY_BUDGET` | `163840` | Bytes of transcript replayed into a replacement session. On the official harness the replay shrinks further so the whole prompt stays under 188,000 bytes; with `AGY_GW_HARNESS_PATCH_CMD` set, this budget is the only limit. |
@@ -580,9 +596,12 @@ gateway falls back to the official harness and `/readyz` reports
 - **Crash recovery.** After a runtime crash, idle sessions resume through ACP
   `session/resume`. A turn that was in flight is lost; the client gets an
   error, and its retry is replayed.
-- **Session close.** `session/close` is best effort; the gateway then deletes
-  the session's conversation files itself, also on shutdown.
-- **Sweep interval.** Sessions are swept once a minute.
+- **Session close.** `session/close` is best effort and keeps the session's
+  conversation files. The gateway deletes them itself when it closes a session
+  for good: after `AGY_GW_SESSION_RETENTION`, after a failed request or a failed
+  resume, and on shutdown.
+- **Sweep interval.** Sessions are swept once a minute, or twice per
+  `AGY_GW_SESSION_TTL` when that is shorter than two minutes.
 
 ## Development
 

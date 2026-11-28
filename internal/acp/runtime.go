@@ -204,7 +204,10 @@ func (r *Runtime) discover(ctx context.Context, conn *sdk.ClientSideConnection) 
 	if err != nil {
 		return err
 	}
-	defer r.CloseSession(context.WithoutCancel(ctx), string(resp.SessionId))
+	defer func() {
+		r.CloseSession(context.WithoutCancel(ctx), string(resp.SessionId))
+		r.PurgeSession(string(resp.SessionId))
+	}()
 	models, modelOpt, levelOpt := modelsFromConfig(resp.ConfigOptions)
 	if len(models) == 0 {
 		return errors.New("runtime reported no models")
@@ -389,23 +392,30 @@ func (r *Runtime) removeWorkDir(dir string) {
 	}
 }
 
-// CloseSession closes a session, best effort, and purges its stored
-// conversation from the runtime state directory.
+// CloseSession closes a session, best effort. The runtime keeps the
+// session's conversation files, so session/resume can open it again.
 func (r *Runtime) CloseSession(ctx context.Context, sessionID string) {
-	if conn, err := r.Conn(); err == nil {
-		cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		if _, err := conn.CloseSession(cctx, sdk.CloseSessionRequest{SessionId: sdk.SessionId(sessionID)}); err != nil {
-			r.log.Debug("session/close failed", slog.String("session", sessionID), slog.Any("err", err))
-		}
-		cancel()
+	conn, err := r.Conn()
+	if err != nil {
+		return
 	}
-	r.purge(sessionID)
+	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	if _, err := conn.CloseSession(cctx, sdk.CloseSessionRequest{SessionId: sdk.SessionId(sessionID)}); err != nil {
+		r.log.Debug("session/close failed", slog.String("session", sessionID), slog.Any("err", err))
+	}
 }
 
 // RemoveWorkDir deletes a directory made by NewWorkDir.
 func (r *Runtime) RemoveWorkDir(dir string) { r.removeWorkDir(dir) }
 
-func (r *Runtime) purge(sessionID string) {
+// EnsureWorkDir creates a session's working directory again when it is gone,
+// for example because the system cleared old temporary files.
+func (r *Runtime) EnsureWorkDir(dir string) error { return os.MkdirAll(dir, 0o700) }
+
+// PurgeSession deletes a session's stored conversation from the runtime
+// state directory. The session cannot be resumed afterwards.
+func (r *Runtime) PurgeSession(sessionID string) {
 	if r.opt.GeminiDir == "" || !safeID(sessionID) {
 		return
 	}

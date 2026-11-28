@@ -53,7 +53,11 @@ type Config struct {
 	// HarnessCacheDir keeps patched copies across restarts.
 	HarnessCacheDir string
 
+	// SessionTTL is the idle time after which a session is parked: closed in
+	// the runtime, files kept. SessionRetention is how long a parked session
+	// stays resumable after its last use.
 	SessionTTL        time.Duration
+	SessionRetention  time.Duration
 	MaxSessions       int
 	ToolResultTimeout time.Duration
 	RequestTimeout    time.Duration
@@ -79,6 +83,7 @@ func Load(getenv func(string) string) (*Config, error) {
 		RuntimeVersion:    install.DefaultVersion,
 		WorkDir:           filepath.Join(os.TempDir(), "agy-gateway"),
 		SessionTTL:        30 * time.Minute,
+		SessionRetention:  7 * 24 * time.Hour,
 		MaxSessions:       64,
 		ToolResultTimeout: 170 * time.Second,
 		RequestTimeout:    15 * time.Minute,
@@ -147,6 +152,7 @@ func Load(getenv func(string) string) (*Config, error) {
 	str("AGY_GW_MCP_SERVER_NAME", &c.MCPServerName)
 	str("AGY_GW_LOG_LEVEL", &c.LogLevel)
 	dur("AGY_GW_SESSION_TTL", &c.SessionTTL)
+	dur("AGY_GW_SESSION_RETENTION", &c.SessionRetention)
 	dur("AGY_GW_TOOL_RESULT_TIMEOUT", &c.ToolResultTimeout)
 	dur("AGY_GW_REQUEST_TIMEOUT", &c.RequestTimeout)
 	num("AGY_GW_MAX_SESSIONS", &c.MaxSessions)
@@ -164,6 +170,9 @@ func Load(getenv func(string) string) (*Config, error) {
 
 	if c.ToolResultTimeout >= 180*time.Second {
 		errs = append(errs, errors.New("AGY_GW_TOOL_RESULT_TIMEOUT must stay below the runtime's 180s MCP call limit"))
+	}
+	if c.SessionRetention < c.SessionTTL {
+		errs = append(errs, errors.New("AGY_GW_SESSION_RETENTION must not be shorter than AGY_GW_SESSION_TTL"))
 	}
 	if !validServerName(c.MCPServerName) {
 		errs = append(errs, fmt.Errorf("AGY_GW_MCP_SERVER_NAME %q: use letters, digits and '-'", c.MCPServerName))

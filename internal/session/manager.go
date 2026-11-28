@@ -32,9 +32,13 @@ type Options struct {
 	// http://127.0.0.1:41234.
 	BridgeURL     func() string
 	MCPServerName string
-	TTL           time.Duration
-	MaxSessions   int
-	ReplayBudget  int
+	// TTL is the idle time after which a session is parked. Retention, which
+	// must be positive, is how long after its last use a parked session is
+	// kept before its files are deleted.
+	TTL          time.Duration
+	Retention    time.Duration
+	MaxSessions  int
+	ReplayBudget int
 	// MaxPromptBytes caps the text of one prompt, replay included; 0 means no
 	// cap. The official harness cuts a user message at about 191,500 bytes.
 	MaxPromptBytes int
@@ -117,11 +121,28 @@ type Partial struct {
 	keep bool
 }
 
-// Len returns the number of live sessions.
+// Len returns the number of live sessions, the ones MaxSessions limits.
 func (m *Manager) Len() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	return len(m.sessions)
+	return len(m.sessions) - m.parkedLocked()
+}
+
+// Parked returns the number of parked sessions.
+func (m *Manager) Parked() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.parkedLocked()
+}
+
+func (m *Manager) parkedLocked() int {
+	n := 0
+	for _, s := range m.sessions {
+		if s.parked {
+			n++
+		}
+	}
+	return n
 }
 
 // Dispatch routes a session/update notification to its session.
@@ -152,9 +173,11 @@ func (m *Manager) RuntimeRestarted(error) {
 		waiting := len(s.emitted) > 0
 		s.mu.Unlock()
 		m.mu.Lock()
-		if s.busy || waiting || s.currentTurn().active() {
+		switch {
+		case s.parked: // closed in the runtime already; the next request resumes it
+		case s.busy || waiting || s.currentTurn().active():
 			lost = append(lost, s)
-		} else {
+		default:
 			s.needsResume = true
 		}
 		m.mu.Unlock()
@@ -181,18 +204,30 @@ func (m *Manager) Run(ctx context.Context) {
 	}
 }
 
+// sweep parks sessions idle past the TTL and purges parked ones unused for
+// the retention time.
 func (m *Manager) sweep() {
-	cutoff := time.Now().Add(-m.opt.TTL)
+	now := time.Now()
+	idle, expired := now.Add(-m.opt.TTL), now.Add(-m.opt.Retention)
 	m.mu.Lock()
-	var old []*Session
+	var toPark, toPurge []*Session
+	var parking []*parking
 	for _, s := range m.sessions {
-		if !s.busy && s.lastUsed.Before(cutoff) {
-			old = append(old, s)
+		switch {
+		case s.busy:
+		case s.parked && s.lastUsed.Before(expired):
+			toPurge = append(toPurge, s)
+		case !s.parked && s.lastUsed.Before(idle):
+			toPark = append(toPark, s)
+			parking = append(parking, m.markParked(s))
 		}
 	}
 	m.mu.Unlock()
-	for _, s := range old {
-		m.close(s, "idle")
+	for i, s := range toPark {
+		m.finishPark(s, parking[i], "idle")
+	}
+	for _, s := range toPurge {
+		m.close(s, "parked session expired")
 	}
 }
 
@@ -209,7 +244,48 @@ func (m *Manager) CloseAll() {
 	}
 }
 
-// close removes a session, cancels its turn and deletes its runtime state.
+// parking is the state of a session being parked.
+type parking struct {
+	done  chan struct{}
+	stale bool // the runtime does not hold the session open
+}
+
+// markParked turns an idle live session into a parked one; the caller holds
+// m.mu and then calls finishPark without it.
+func (m *Manager) markParked(s *Session) *parking {
+	p := &parking{done: make(chan struct{}), stale: s.needsResume}
+	s.parked, s.needsResume, s.parkDone = true, true, p.done
+	// Counted before mu is released, so a shutdown waits for the close.
+	m.closing.Add(1)
+	return p
+}
+
+// finishPark cancels the session's turn and closes it in the runtime, which
+// keeps its files, so the next request can resume it. Its work dir and bridge
+// tenant stay.
+func (m *Manager) finishPark(s *Session, p *parking, reason string) {
+	m.log.Info("parking session", logSession(s.id), logReason(reason))
+	t := s.currentTurn()
+	ctx := context.WithoutCancel(m.ctx)
+	if t.active() {
+		m.opt.Runtime.Cancel(ctx, s.id)
+	}
+	go func() {
+		defer m.closing.Done()
+		defer close(p.done)
+		if t != nil {
+			select {
+			case <-t.done:
+			case <-time.After(30 * time.Second):
+			}
+		}
+		if !p.stale {
+			m.opt.Runtime.CloseSession(ctx, s.id)
+		}
+	}()
+}
+
+// close removes a session, cancels its turn and deletes its files.
 func (m *Manager) close(s *Session, reason string) {
 	m.mu.Lock()
 	if s.closed {
@@ -217,6 +293,7 @@ func (m *Manager) close(s *Session, reason string) {
 		return
 	}
 	s.closed = true
+	open := !s.needsResume // the runtime holds the session open
 	delete(m.sessions, s.id)
 	for id, owner := range m.calls {
 		if owner == s {
@@ -242,7 +319,10 @@ func (m *Manager) close(s *Session, reason string) {
 			case <-time.After(30 * time.Second):
 			}
 		}
-		m.opt.Runtime.CloseSession(ctx, s.id)
+		if open {
+			m.opt.Runtime.CloseSession(ctx, s.id)
+		}
+		m.opt.Runtime.PurgeSession(s.id)
 		m.opt.Runtime.RemoveWorkDir(s.workDir)
 	}()
 }
@@ -263,6 +343,10 @@ func (m *Manager) Handle(ctx context.Context, rq *Request, em Emitter) (*Outcome
 		return nil, &Partial{Err: oerr}
 	}
 	if s != nil {
+		if oerr := m.unpark(s); oerr != nil {
+			m.release(s, nil, nil, nil)
+			return nil, &Partial{Err: oerr}
+		}
 		if err := m.prepare(ctx, s, rq); err != nil {
 			m.log.Warn("cannot reuse session; starting a new one", logSession(s.id), slog.Any("err", err))
 			m.release(s, nil, nil, nil)
@@ -304,21 +388,52 @@ func (m *Manager) Handle(ctx context.Context, rq *Request, em Emitter) (*Outcome
 	return out, nil
 }
 
-// prepare resumes a session after a runtime restart and applies the model.
+// unpark makes a matched parked session live again, parking the least
+// recently used idle session if the gateway is full.
+func (m *Manager) unpark(s *Session) *openai.Error {
+	m.mu.Lock()
+	parked := s.parked
+	m.mu.Unlock()
+	if !parked {
+		return nil
+	}
+	if err := m.makeRoom(); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	s.parked = false
+	m.mu.Unlock()
+	return nil
+}
+
+// prepare resumes a session that the runtime no longer holds open, after a
+// restart or a park, and applies the model.
 func (m *Manager) prepare(ctx context.Context, s *Session, rq *Request) error {
 	m.mu.Lock()
-	resume := s.needsResume
+	resume, parkDone := s.needsResume, s.parkDone
 	m.mu.Unlock()
 	if resume {
+		// A close still on its way would close the resumed session.
+		if parkDone != nil {
+			select {
+			case <-parkDone:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
 		conn, err := m.opt.Runtime.Conn()
 		if err != nil {
 			return err
+		}
+		if err := m.opt.Runtime.EnsureWorkDir(s.workDir); err != nil {
+			return fmt.Errorf("work dir: %w", err)
 		}
 		if _, err := conn.ResumeSession(ctx, sdk.ResumeSessionRequest{
 			SessionId: sdk.SessionId(s.id), Cwd: s.workDir, McpServers: m.mcpServers(s),
 		}); err != nil {
 			return fmt.Errorf("session/resume: %w", err)
 		}
+		m.log.Info("resumed session", logSession(s.id))
 		m.mu.Lock()
 		s.needsResume = false
 		s.model = acp.Model{}
@@ -595,24 +710,32 @@ func (m *Manager) create(ctx context.Context, rq *Request) (*Session, *openai.Er
 	return s, nil
 }
 
-// makeRoom evicts the least recently used idle session when full.
+// makeRoom parks the least recently used idle live session when the
+// gateway is full of live sessions.
 func (m *Manager) makeRoom() *openai.Error {
 	m.mu.Lock()
-	if m.opt.MaxSessions <= 0 || len(m.sessions) < m.opt.MaxSessions {
-		m.mu.Unlock()
-		return nil
-	}
+	live := 0
 	var victim *Session
 	for _, s := range m.sessions {
+		if s.parked {
+			continue
+		}
+		live++
 		if !s.busy && (victim == nil || s.lastUsed.Before(victim.lastUsed)) {
 			victim = s
 		}
 	}
-	m.mu.Unlock()
+	if m.opt.MaxSessions <= 0 || live < m.opt.MaxSessions {
+		m.mu.Unlock()
+		return nil
+	}
 	if victim == nil {
+		m.mu.Unlock()
 		return openai.TooManySessions()
 	}
-	m.close(victim, "evicted (max sessions)")
+	p := m.markParked(victim)
+	m.mu.Unlock()
+	m.finishPark(victim, p, "evicted (max sessions)")
 	return nil
 }
 

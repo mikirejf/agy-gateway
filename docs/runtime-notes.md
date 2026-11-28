@@ -74,6 +74,19 @@ session `list`/`resume`/`additionalDirectories`, `auth.logout`,
   call and before that call's tool call is emitted. The gateway reports
   `used` as `prompt_tokens`.
 
+## Session close and resume
+
+Measured on agy 1.5.x:
+
+- `session/close` keeps the session's files (`conversations/<id>.db`,
+  `brain/<id>/`, `annotations/<id>.pbtxt`, about 1 MB together).
+- `session/resume {sessionId, cwd, mcpServers}` then restores the full
+  context, both in the same process and in a new process after SIGKILL: the
+  model recalled a code word from before. The runtime writes its conversation
+  files continuously, so they survive a kill.
+- The gateway parks idle sessions this way, closing without deleting, and
+  deletes the files itself when it gives a session up.
+
 ## Distribution and startup
 
 - The release archive holds two files that must stay side by side:
