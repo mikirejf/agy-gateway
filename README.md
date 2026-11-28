@@ -548,7 +548,11 @@ gateway falls back to the official harness and `/readyz` reports
   the runtime.
 - **Edited history.** History that the client edited or truncated cannot be
   applied to an existing session. It starts a new session with a transcript
-  replay, which is not an exact reproduction.
+  replay, which is not an exact reproduction. One case is exempt: a client
+  that drops a reply with no text and no tool calls and sends the same request
+  again (Droid does). That session goes on, and the model is told its reply
+  was empty. When the retry's reply is empty too, Droid keeps it but leaves it
+  out of later requests; the session still matches.
 - **Crash recovery.** After a runtime crash, idle sessions resume through ACP
   `session/resume`. A turn that was in flight is lost; the client gets an
   error, and its retry is replayed.

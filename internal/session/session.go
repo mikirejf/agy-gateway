@@ -101,6 +101,7 @@ type Session struct {
 	lastUsed    time.Time
 	history     []string // message fingerprints the runtime has seen
 	lastCalls   []string // ids of the tool calls in the last response, in order
+	lastResults []string // client's ids of the tool results in the last request
 	model       acp.Model
 
 	mu sync.Mutex

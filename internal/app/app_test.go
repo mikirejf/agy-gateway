@@ -1307,6 +1307,159 @@ func TestMidChatSystemNoticeStartsTurn(t *testing.T) {
 	}
 }
 
+// TestRetryAfterEmptyReply is what Droid does with a reply that has no text
+// and no tool calls: it drops the reply and sends the same request again. The
+// session must go on with a note, not start over with a replayed transcript.
+func TestRetryAfterEmptyReply(t *testing.T) {
+	e := newEnv(t, nil)
+	e.agent.OnPrompt(func(t *acptest.Turn) (sdk.StopReason, error) {
+		switch text := t.Text(); {
+		case strings.Contains(text, "did not accept your last reply"):
+			return sdk.StopReasonEndTurn, t.Say("waiting for the task")
+		case strings.Contains(text, "<conversation>"):
+			return sdk.StopReasonEndTurn, t.Say("replayed")
+		case strings.Contains(text, "hello"):
+			return sdk.StopReasonEndTurn, t.Say("\n")
+		default:
+			return sdk.StopReasonEndTurn, t.Say("echo: " + text)
+		}
+	})
+	msgs := []any{
+		map[string]any{"role": "system", "content": "You are Droid."},
+		user("hello"),
+	}
+	body := func() map[string]any { return map[string]any{"model": "mock-1", "messages": msgs} }
+	status, empty := e.chat(body())
+	if status != 200 || message(t, empty)["content"] != "\n" {
+		t.Fatalf("%d %v", status, empty)
+	}
+	status, retried := e.chat(body())
+	if status != 200 || message(t, retried)["content"] != "waiting for the task" {
+		t.Fatalf("retry: %d %v", status, retried)
+	}
+	ids := e.agent.Sessions()
+	if len(ids) != 1 || e.app.Sessions.Len() != 1 || len(e.agent.PromptsOf(ids[0])) != 2 {
+		t.Fatalf("the retry must continue the session: %v", ids)
+	}
+	if p := promptText(e.agent.PromptsOf(ids[0])[1]); strings.Contains(p, "hello") {
+		t.Fatalf("history was re-sent: %q", p)
+	}
+
+	msgs = append(msgs, message(t, retried), user("thanks"))
+	status, follow := e.chat(body())
+	if status != 200 || message(t, follow)["content"] != "echo: thanks" {
+		t.Fatalf("follow-up: %d %v", status, follow)
+	}
+	if len(e.agent.Sessions()) != 1 || len(e.agent.PromptsOf(ids[0])) != 3 {
+		t.Fatalf("follow-up did not reuse the session: %v", e.agent.Sessions())
+	}
+}
+
+// TestRetryAfterEmptyReplyToToolResult: the empty reply ends the turn a tool
+// result continued, so the retried request ends with that result again. It is
+// neither a late result nor a result submitted twice.
+func TestRetryAfterEmptyReplyToToolResult(t *testing.T) {
+	for _, renamed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("renamed=%v", renamed), func(t *testing.T) {
+			e := newEnv(t, nil)
+			e.agent.OnPrompt(func(t *acptest.Turn) (sdk.StopReason, error) {
+				if strings.Contains(t.Text(), "did not accept your last reply") {
+					return sdk.StopReasonEndTurn, t.Say("Paris is rainy")
+				}
+				if _, err := t.Call("get_weather", map[string]any{"city": "Paris"}); err != nil {
+					return "", err
+				}
+				return sdk.StopReasonEndTurn, t.Say("\n")
+			})
+			msgs := []any{user("weather in Paris")}
+			body := func() map[string]any {
+				return map[string]any{"model": "mock-1", "tools": []any{weatherTool}, "messages": msgs}
+			}
+			_, first := e.chat(body())
+			call := toolCalls(t, first)[0]
+			id := as[string](t, call["id"])
+			echoed := message(t, first)
+			if renamed {
+				id = "call_f58cde07358238f9_0"
+				echoed = map[string]any{"role": "assistant", "content": nil, "tool_calls": []any{map[string]any{
+					"id": id, "type": "function",
+					"function": map[string]any{"name": "get_weather", "arguments": as[map[string]any](t, call["function"])["arguments"]},
+				}}}
+			}
+			msgs = append(msgs, echoed, toolResult(id, "rain"))
+			status, empty := e.chat(body())
+			if status != 200 || message(t, empty)["content"] != "\n" {
+				t.Fatalf("%d %v", status, empty)
+			}
+			status, retried := e.chat(body())
+			if status != 200 || message(t, retried)["content"] != "Paris is rainy" {
+				t.Fatalf("retry: %d %v", status, retried)
+			}
+			ids := e.agent.Sessions()
+			if len(ids) != 1 || len(e.agent.PromptsOf(ids[0])) != 2 {
+				t.Fatalf("the retry must continue the session: %v", ids)
+			}
+		})
+	}
+}
+
+// TestRetryAfterEmptyReplyOfIdenticalChat: two identical chats wait on the
+// same tool call. One answers it, gets an empty reply, and is retried; the
+// other's first result must still settle its own call, not take that retry.
+// Only issued ids can tell such chats apart: results with renamed ids that
+// match both start a new session (TestRenamedCallIDsOfIdenticalChats).
+func TestRetryAfterEmptyReplyOfIdenticalChat(t *testing.T) {
+	e := newEnv(t, nil)
+	var mu sync.Mutex
+	settled := map[string]string{}
+	e.agent.OnPrompt(func(t *acptest.Turn) (sdk.StopReason, error) {
+		if strings.Contains(t.Text(), "did not accept your last reply") {
+			return sdk.StopReasonEndTurn, t.Say("retried")
+		}
+		r, err := t.Call("get_weather", map[string]any{"city": "Paris"})
+		if err != nil {
+			return "", err
+		}
+		mu.Lock()
+		settled[t.Session.ID] = r.Text
+		mu.Unlock()
+		return sdk.StopReasonEndTurn, t.Say("\n")
+	})
+	start := []any{user("weather in Paris")}
+	body := func(msgs []any) map[string]any {
+		return map[string]any{"model": "mock-1", "tools": []any{weatherTool}, "messages": msgs}
+	}
+	withResult := func(first map[string]any) []any {
+		id := as[string](t, toolCalls(t, first)[0]["id"])
+		return append(slices.Clone(start), message(t, first), toolResult(id, "rain"))
+	}
+	_, firstA := e.chat(body(start))
+	_, firstB := e.chat(body(start))
+	ids := e.agent.Sessions()
+	if len(ids) != 2 {
+		t.Fatalf("want two sessions: %v", ids)
+	}
+	a, b := withResult(firstA), withResult(firstB)
+
+	if status, r := e.chat(body(a)); status != 200 || message(t, r)["content"] != "\n" {
+		t.Fatalf("A: %d %v", status, r)
+	}
+	if status, r := e.chat(body(b)); status != 200 || message(t, r)["content"] != "\n" {
+		t.Fatalf("B's first result must reach its own turn: %d %v", status, r)
+	}
+	mu.Lock()
+	if settled[ids[0]] != "rain" || settled[ids[1]] != "rain" {
+		t.Fatalf("both calls must settle: %v", settled)
+	}
+	mu.Unlock()
+	if status, r := e.chat(body(a)); status != 200 || message(t, r)["content"] != "retried" {
+		t.Fatalf("A's retry: %d %v", status, r)
+	}
+	if len(e.agent.Sessions()) != 2 || len(e.agent.PromptsOf(ids[0])) != 2 || len(e.agent.PromptsOf(ids[1])) != 1 {
+		t.Fatalf("the retry must continue A only: A %d prompts, B %d", len(e.agent.PromptsOf(ids[0])), len(e.agent.PromptsOf(ids[1])))
+	}
+}
+
 // TestCancellationOnlyAffectsItsOwnWaitingChat: two identical chats wait on a
 // tool call; a "never mind" in one must not cancel the call waiting in the other.
 func TestCancellationOnlyAffectsItsOwnWaitingChat(t *testing.T) {
@@ -1450,5 +1603,43 @@ func TestEvictedChatDoesNotJoinItsTwin(t *testing.T) {
 	b = append(b, message(t, b1), toolResult(bID, "17"))
 	if got := message(t, chat(b))["content"]; got != "weather=17" {
 		t.Errorf("the twin's waiting call was lost: %v", got)
+	}
+}
+
+// TestFollowUpAfterAcceptedEmptyReply: Droid takes an empty reply when its
+// retry gets one too, then leaves it out of every later request.
+func TestFollowUpAfterAcceptedEmptyReply(t *testing.T) {
+	e := newEnv(t, nil)
+	e.agent.OnPrompt(func(t *acptest.Turn) (sdk.StopReason, error) {
+		switch text := t.Text(); {
+		case strings.Contains(text, "<conversation>"):
+			return sdk.StopReasonEndTurn, t.Say("replayed")
+		case strings.Contains(text, "hello"), strings.Contains(text, "did not accept your last reply"):
+			return sdk.StopReasonEndTurn, t.Say("\n")
+		default:
+			return sdk.StopReasonEndTurn, t.Say("echo: " + text)
+		}
+	})
+	msgs := []any{
+		map[string]any{"role": "system", "content": "You are Droid."},
+		user("hello"),
+	}
+	body := func() map[string]any { return map[string]any{"model": "mock-1", "messages": msgs} }
+	for range 2 {
+		if status, out := e.chat(body()); status != 200 || message(t, out)["content"] != "\n" {
+			t.Fatalf("%d %v", status, out)
+		}
+	}
+	msgs = append(msgs, user("thanks"), notice(droidNotice))
+	status, follow := e.chat(body())
+	if status != 200 || !strings.HasPrefix(as[string](t, message(t, follow)["content"]), "echo: ") {
+		t.Fatalf("follow-up: %d %v", status, follow)
+	}
+	ids := e.agent.Sessions()
+	if len(ids) != 1 || len(e.agent.PromptsOf(ids[0])) != 3 {
+		t.Fatalf("follow-up did not reuse the session: %v", ids)
+	}
+	if p := promptText(e.agent.PromptsOf(ids[0])[2]); strings.Contains(p, "hello") {
+		t.Fatalf("history was re-sent: %q", p)
 	}
 }

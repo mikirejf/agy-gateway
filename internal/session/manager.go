@@ -246,20 +246,22 @@ func (m *Manager) Handle(ctx context.Context, rq *Request, em Emitter) (*Outcome
 		return nil, &Partial{Err: openai.UsageLimit(at, time.Now())}
 	}
 	fps := fingerprints(rq.Messages)
-	s, start, oerr := m.acquire(rq, fps)
+	ids := resultIDs(rq.Messages) // before acquire adopts the issued ids
+	s, start, retry, oerr := m.acquire(rq, fps, ids)
 	if oerr != nil {
 		return nil, &Partial{Err: oerr}
 	}
 	if s != nil {
 		if err := m.prepare(ctx, s, rq); err != nil {
 			m.log.Warn("cannot reuse session; starting a new one", logSession(s.id), slog.Any("err", err))
-			m.release(s, nil, nil)
+			m.release(s, nil, nil, nil)
 			m.close(s, "reuse failed")
 			s = nil
 		}
 	}
 	fresh := s == nil
 	if fresh {
+		retry = false
 		var err *openai.Error
 		if s, err = m.create(ctx, rq); err != nil {
 			return nil, &Partial{Err: err}
@@ -272,7 +274,7 @@ func (m *Manager) Handle(ctx context.Context, rq *Request, em Emitter) (*Outcome
 		j = &jsonEmitter{next: em}
 		em = j
 	}
-	out, p := m.serve(ctx, s, rq, start, fresh, em)
+	out, p := m.serve(ctx, s, rq, start, fresh, retry, em)
 	if j != nil {
 		if p == nil {
 			out, p = m.finishJSON(ctx, s, rq, j, out)
@@ -281,13 +283,13 @@ func (m *Manager) Handle(ctx context.Context, rq *Request, em Emitter) (*Outcome
 		}
 	}
 	if p != nil {
-		m.release(s, nil, nil)
+		m.release(s, nil, nil, nil)
 		if !p.keep {
 			m.close(s, "request failed: "+p.Err.Message)
 		}
 		return nil, p
 	}
-	m.release(s, fps, out)
+	m.release(s, fps, ids, out)
 	return out, nil
 }
 
@@ -322,10 +324,28 @@ func (m *Manager) prepare(ctx context.Context, s *Session, rq *Request) error {
 
 // acquire finds the session for a request and marks it busy. It returns
 // nil when a new session is needed; start is the first message the runtime
-// has not seen.
-func (m *Manager) acquire(rq *Request, fps []string) (s *Session, start int, oerr *openai.Error) {
+// has not seen. retry reports a request sent again after an empty reply.
+// ids are the request's trailing tool result ids as the client sent them.
+func (m *Manager) acquire(rq *Request, fps, ids []string) (s *Session, start int, retry bool, oerr *openai.Error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	// 0. The same request again after a reply with no text and no tool calls.
+	// Droid rejects such a reply and retries without it; the runtime already
+	// holds that empty turn, so the session goes on instead of a replay.
+	// Fingerprints leave out call ids, so the result ids tell a retry from
+	// an identical chat submitting its own results for the first time.
+	key := toolsKey(rq.Tools)
+	empty := fingerprint(openai.Message{Role: "assistant"})
+	for _, c := range m.sessions {
+		if c.owner != rq.Owner || c.toolsKey != key || c.busy || len(c.history) != len(fps)+1 {
+			continue
+		}
+		if c.history[len(fps)] == empty && slices.Equal(c.history[:len(fps)], fps) && slices.Equal(c.lastResults, ids) {
+			c.busy = true
+			return c, len(fps), true, nil
+		}
+	}
 
 	// 1. Tool results for calls this gateway issued.
 	lastAssistant := -1
@@ -343,34 +363,40 @@ func (m *Manager) acquire(rq *Request, fps []string) (s *Session, start int, oer
 			continue
 		}
 		if s != nil && s != owner {
-			return nil, 0, openai.InvalidRequest("messages", "tool results belong to different conversations")
+			return nil, 0, false, openai.InvalidRequest("messages", "tool results belong to different conversations")
 		}
 		s = owner
 	}
 	if s != nil {
 		if s.busy {
-			return nil, 0, openai.Busy("this conversation is already being served by another request")
+			return nil, 0, false, openai.Busy("this conversation is already being served by another request")
 		}
 		s.busy = true
-		return s, lastAssistant + 1, nil
+		return s, lastAssistant + 1, false, nil
 	}
 
 	// 2. Longest recorded prefix: the client re-sent what the runtime saw
 	// and appended new user input.
-	key := toolsKey(rq.Tools)
 	var best []*Session // the longest matches; more than one means identical chats
+	n := 0              // how much of best's history the request re-sends
 	for _, c := range m.sessions {
-		if c.owner != rq.Owner || c.toolsKey != key || c.busy || len(c.history) >= len(fps) {
+		h := c.history
+		// Droid takes an empty reply when its retry gets one too, but leaves
+		// it out of every later request.
+		if k := len(h) - 1; k >= 0 && h[k] == empty && (k >= len(fps) || fps[k] != empty) {
+			h = h[:k]
+		}
+		if c.owner != rq.Owner || c.toolsKey != key || c.busy || len(h) >= len(fps) {
 			continue
 		}
-		if len(best) > 0 && len(c.history) < len(best[0].history) {
+		if len(best) > 0 && len(h) < n {
 			continue
 		}
-		if !slices.Equal(c.history, fps[:len(c.history)]) {
+		if !slices.Equal(h, fps[:len(h)]) {
 			continue
 		}
 		onlyInput := true
-		for _, msg := range rq.Messages[len(c.history):] {
+		for _, msg := range rq.Messages[len(h):] {
 			if msg.Role != "user" && msg.Role != "tool" {
 				onlyInput = false
 			}
@@ -378,24 +404,24 @@ func (m *Manager) acquire(rq *Request, fps []string) (s *Session, start int, oer
 		if !onlyInput {
 			continue
 		}
-		if len(best) > 0 && len(c.history) > len(best[0].history) {
+		if len(best) > 0 && len(h) > n {
 			best = best[:0]
 		}
-		best = append(best, c)
+		best, n = append(best, c), len(h)
 	}
 	if len(best) > 0 {
 		var echoed []openai.ToolCall
-		if n := len(best[0].history); n > 0 {
+		if n > 0 {
 			echoed = rq.Messages[n-1].ToolCalls
 		}
 		s = pickTied(best, echoed)
 	}
 	if s != nil {
 		s.busy = true
-		rq.Messages = adoptCallIDs(rq.Messages, len(s.history)-1, s.lastCalls)
-		return s, len(s.history), nil
+		rq.Messages = adoptCallIDs(rq.Messages, n-1, s.lastCalls)
+		return s, n, false, nil
 	}
-	return nil, 0, nil
+	return nil, 0, false, nil
 }
 
 // pickTied chooses among sessions whose recorded history is identical. Calls
@@ -449,9 +475,25 @@ func adoptCallIDs(msgs []openai.Message, at int, issued []string) []openai.Messa
 	return out
 }
 
+// resultIDs returns the ids of the tool results after the last assistant
+// message.
+func resultIDs(msgs []openai.Message) []string {
+	var ids []string
+	for _, msg := range slices.Backward(msgs) {
+		if msg.Role == "assistant" {
+			break
+		}
+		if msg.Role == "tool" {
+			ids = append(ids, msg.ToolCallID)
+		}
+	}
+	return ids
+}
+
 // release ends the request's hold on a session. A response (out) is
-// recorded after the request's messages (fps); nil out records nothing.
-func (m *Manager) release(s *Session, fps []string, out *Outcome) {
+// recorded after the request's messages (fps, with result ids); nil out
+// records nothing.
+func (m *Manager) release(s *Session, fps, ids []string, out *Outcome) {
 	if out != nil {
 		fps = append(fps, fingerprint(assistantMessage(out)))
 	}
@@ -461,6 +503,7 @@ func (m *Manager) release(s *Session, fps []string, out *Outcome) {
 	s.lastUsed = time.Now()
 	if out != nil {
 		s.history = fps
+		s.lastResults = ids
 		s.lastCalls = s.lastCalls[:0]
 		for _, c := range out.ToolCalls {
 			s.lastCalls = append(s.lastCalls, c.ID)
@@ -562,8 +605,12 @@ func (m *Manager) makeRoom() *openai.Error {
 	return nil
 }
 
+// retryNote is the prompt for a request sent again after an empty reply;
+// the request itself holds nothing the runtime has not seen.
+const retryNote = "The client did not accept your last reply because it had no text and no tool calls, and asked again. Reply to the latest input."
+
 // serve delivers the new input to the runtime and streams the response.
-func (m *Manager) serve(ctx context.Context, s *Session, rq *Request, start int, fresh bool, em Emitter) (*Outcome, *Partial) {
+func (m *Manager) serve(ctx context.Context, s *Session, rq *Request, start int, fresh, retry bool, em Emitter) (*Outcome, *Partial) {
 	names := callNames(rq.Messages)
 	input := rq.Messages[start:]
 	if t := s.currentTurn(); t.active() {
@@ -596,6 +643,10 @@ func (m *Manager) serve(ctx context.Context, s *Session, rq *Request, start int,
 		}
 	}
 	blocks = append(blocks, promptBlocks(input, names)...)
+	if retry {
+		m.log.Info("the client retried an empty reply; continuing the session", logSession(s.id))
+		blocks = append(blocks, sdk.TextBlock(retryNote))
+	}
 	if len(blocks) == 0 {
 		return nil, &Partial{Err: openai.InvalidRequest("messages", "the request contains no new input for the model"), keep: true}
 	}
