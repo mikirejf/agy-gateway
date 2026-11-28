@@ -1306,3 +1306,149 @@ func TestMidChatSystemNoticeStartsTurn(t *testing.T) {
 		t.Fatalf("the notice must be a prompt of the same session: %v", ids)
 	}
 }
+
+// TestCancellationOnlyAffectsItsOwnWaitingChat: two identical chats wait on a
+// tool call; a "never mind" in one must not cancel the call waiting in the other.
+func TestCancellationOnlyAffectsItsOwnWaitingChat(t *testing.T) {
+	e := newEnv(t, nil)
+	canceled := make(chan string, 2)
+	e.agent.OnPrompt(func(t *acptest.Turn) (sdk.StopReason, error) {
+		if strings.Contains(t.Text(), "never mind") {
+			return sdk.StopReasonEndTurn, t.Say("ok, dropped")
+		}
+		if r, err := t.Call("get_weather", map[string]any{"city": "Paris"}); err == nil && !r.IsError {
+			return sdk.StopReasonEndTurn, t.Say("weather=" + r.Text)
+		}
+		canceled <- t.Session.ID
+		<-t.Ctx.Done()
+		return sdk.StopReasonCancelled, nil
+	})
+	chat := func(msgs []any) map[string]any {
+		status, out := e.chat(map[string]any{"model": "mock-1", "tools": []any{weatherTool}, "messages": msgs})
+		if status != 200 {
+			t.Fatalf("status %d: %v", status, out)
+		}
+		return out
+	}
+	a, b := []any{user("weather in Paris")}, []any{user("weather in Paris")}
+	a1, b1 := chat(a), chat(b)
+	ids := e.agent.Sessions()
+	if len(ids) != 2 {
+		t.Fatalf("expected two live sessions: %v", ids)
+	}
+	b = append(b, message(t, b1), user("never mind"))
+	if got := message(t, chat(b))["content"]; got != "ok, dropped" {
+		t.Fatalf("cancel response: %v", got)
+	}
+	if got := <-canceled; got != ids[1] {
+		t.Errorf("canceled chat %s instead of chat %s", got, ids[1])
+	}
+	aID := as[string](t, toolCalls(t, a1)[0]["id"])
+	a = append(a, message(t, a1), toolResult(aID, "17"))
+	if got := message(t, chat(a))["content"]; got != "weather=17" {
+		t.Errorf("unrelated tool no longer waited: %v", got)
+	}
+}
+
+// TestRenamedCallIDsOfIdenticalChats: two identical chats wait on a tool call
+// and Droid answers one under an id of its own. The gateway cannot tell which
+// chat it is, so a fresh session takes it and the other chat keeps waiting.
+func TestRenamedCallIDsOfIdenticalChats(t *testing.T) {
+	e := newEnv(t, nil)
+	e.agent.OnPrompt(weatherAgent)
+	chat := func(msgs []any) map[string]any {
+		status, out := e.chat(map[string]any{"model": "mock-1", "tools": []any{weatherTool}, "messages": msgs})
+		if status != 200 {
+			t.Fatalf("status %d: %v", status, out)
+		}
+		return out
+	}
+	a, b := []any{user("weather in Paris")}, []any{user("weather in Paris")}
+	a1, b1 := chat(a), chat(b)
+	waiting := e.agent.Sessions()
+	if len(waiting) != 2 {
+		t.Fatalf("expected two live sessions: %v", waiting)
+	}
+	const droidID = "call_f58cde07358238f9_0"
+	echoed := map[string]any{"role": "assistant", "content": nil, "tool_calls": []any{map[string]any{
+		"id": droidID, "type": "function",
+		"function": map[string]any{"name": "get_weather", "arguments": as[map[string]any](t, toolCalls(t, b1)[0]["function"])["arguments"]},
+	}}}
+	b = append(b, echoed, toolResult(droidID, "B17"))
+	b2 := chat(b)
+	// The fresh session replays the chat and asks for the weather again.
+	if finish(t, b2) != "tool_calls" || len(e.agent.Sessions()) != 3 {
+		t.Fatalf("want a fresh session asking for the tool again: %v, sessions %v", b2, e.agent.Sessions())
+	}
+	for _, id := range waiting {
+		if n := len(e.agent.PromptsOf(id)); n != 1 {
+			t.Errorf("session %s was prompted again: %d prompts", id, n)
+		}
+	}
+
+	aID := as[string](t, toolCalls(t, a1)[0]["id"])
+	a = append(a, message(t, a1), toolResult(aID, "A17"))
+	if got := message(t, chat(a))["content"]; got != "Weather: Paris=A17(error=false)" {
+		t.Errorf("chat A lost its waiting call: %v", got)
+	}
+	b = append(b, message(t, b2), toolResult(as[string](t, toolCalls(t, b2)[0]["id"]), "B18"))
+	if got := message(t, chat(b))["content"]; got != "Weather: Paris=B18(error=false)" {
+		t.Errorf("chat B: %v", got)
+	}
+}
+
+// TestEvictedChatDoesNotJoinItsTwin: two identical chats wait on a tool call
+// and the first is evicted. Its follow-up echoes ids this gateway issued, so
+// it must get a fresh session and not land in the twin's waiting turn.
+func TestEvictedChatDoesNotJoinItsTwin(t *testing.T) {
+	e := newEnv(t, func(c *config.Config) { c.MaxSessions = 2 })
+	e.agent.OnPrompt(func(t *acptest.Turn) (sdk.StopReason, error) {
+		text := t.Text()
+		switch {
+		case strings.Contains(text, "boom"):
+			return "", errors.New("boom")
+		case strings.Contains(text, "never mind"):
+			return sdk.StopReasonEndTurn, t.Say("ok, dropped")
+		case strings.Contains(text, "weather in"):
+			r, err := t.Call("get_weather", map[string]any{"city": "Paris"})
+			if err != nil {
+				return "", err
+			}
+			return sdk.StopReasonEndTurn, t.Say("weather=" + r.Text)
+		}
+		return sdk.StopReasonEndTurn, t.Say("echo: " + text)
+	})
+	chat := func(msgs []any) map[string]any {
+		status, out := e.chat(map[string]any{"model": "mock-1", "tools": []any{weatherTool}, "messages": msgs})
+		if status != 200 {
+			t.Fatalf("status %d: %v", status, out)
+		}
+		return out
+	}
+	a, b := []any{user("weather in Paris")}, []any{user("weather in Paris")}
+	a1, b1 := chat(a), chat(b)
+	ids := e.agent.Sessions()
+	if len(ids) != 2 {
+		t.Fatalf("expected two live sessions: %v", ids)
+	}
+	// A third chat evicts A, the least recently used. Its prompt fails, so it
+	// leaves no session behind and the follow-up below does not evict B.
+	if status, _ := e.chat(map[string]any{"model": "mock-1", "tools": []any{weatherTool}, "messages": []any{user("boom")}}); status == 200 {
+		t.Fatal("the failing chat must not succeed")
+	}
+	eventually(t, 5*time.Second, "A evicted", func() bool { return e.app.Sessions.Len() == 1 })
+
+	a = append(a, message(t, a1), user("never mind"))
+	if got := message(t, chat(a))["content"]; got != "ok, dropped" {
+		t.Fatalf("follow-up of the evicted chat: %v", got)
+	}
+	if n := len(e.agent.PromptsOf(ids[1])); n != 1 {
+		t.Fatalf("the twin's session received the follow-up: %d prompts", n)
+	}
+
+	bID := as[string](t, toolCalls(t, b1)[0]["id"])
+	b = append(b, message(t, b1), toolResult(bID, "17"))
+	if got := message(t, chat(b))["content"]; got != "weather=17" {
+		t.Errorf("the twin's waiting call was lost: %v", got)
+	}
+}

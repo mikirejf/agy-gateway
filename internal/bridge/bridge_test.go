@@ -81,6 +81,25 @@ func object(t *testing.T, v any) map[string]any {
 	return m
 }
 
+func TestIsCallID(t *testing.T) {
+	for id, want := range map[string]bool{
+		NewCallID():                      true,
+		"call_0123456789abcdef01234567":  true,
+		"call_f58cde07358238f9_0":        false, // Droid's own id
+		"call_0123456789abcdef0123456":   false, // too short
+		"call_0123456789abcdef012345678": false, // too long
+		"call_0123456789ABCDEF01234567":  false, // uppercase
+		"call_0123456789abcdef0123456g":  false, // not hex
+		"toolu_0123456789abcdef01234567": false,
+		"0123456789abcdef01234567":       false,
+		"":                               false,
+	} {
+		if got := IsCallID(id); got != want {
+			t.Errorf("IsCallID(%q) = %v, want %v", id, got, want)
+		}
+	}
+}
+
 func TestAuth(t *testing.T) {
 	_, tn, _, url := setup(t, time.Second)
 	for _, c := range []struct {

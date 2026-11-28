@@ -355,11 +355,12 @@ func (m *Manager) acquire(rq *Request, fps []string) (s *Session, start int, oer
 	// 2. Longest recorded prefix: the client re-sent what the runtime saw
 	// and appended new user input.
 	key := toolsKey(rq.Tools)
+	var best []*Session // the longest matches; more than one means identical chats
 	for _, c := range m.sessions {
 		if c.owner != rq.Owner || c.toolsKey != key || c.busy || len(c.history) >= len(fps) {
 			continue
 		}
-		if s != nil && len(c.history) <= len(s.history) {
+		if len(best) > 0 && len(c.history) < len(best[0].history) {
 			continue
 		}
 		if !slices.Equal(c.history, fps[:len(c.history)]) {
@@ -371,9 +372,20 @@ func (m *Manager) acquire(rq *Request, fps []string) (s *Session, start int, oer
 				onlyInput = false
 			}
 		}
-		if onlyInput {
-			s = c
+		if !onlyInput {
+			continue
 		}
+		if len(best) > 0 && len(c.history) > len(best[0].history) {
+			best = best[:0]
+		}
+		best = append(best, c)
+	}
+	if len(best) > 0 {
+		var echoed []openai.ToolCall
+		if n := len(best[0].history); n > 0 {
+			echoed = rq.Messages[n-1].ToolCalls
+		}
+		s = pickTied(best, echoed)
 	}
 	if s != nil {
 		s.busy = true
@@ -381,6 +393,26 @@ func (m *Manager) acquire(rq *Request, fps []string) (s *Session, start int, oer
 		return s, len(s.history), nil
 	}
 	return nil, 0, nil
+}
+
+// pickTied chooses among sessions whose recorded history is identical. Calls
+// the client echoes belong to the session that issued those ids. Ids of our own
+// format that no candidate issued belong to a chat that is gone; adopting them
+// would mix two conversations. Only a client that renamed the ids is matched
+// by content, and only when a single candidate is left.
+func pickTied(cands []*Session, echoed []openai.ToolCall) *Session {
+	if len(echoed) == 0 {
+		return cands[0]
+	}
+	for _, c := range cands {
+		if slices.EqualFunc(c.lastCalls, echoed, func(id string, tc openai.ToolCall) bool { return id == tc.ID }) {
+			return c
+		}
+	}
+	if slices.ContainsFunc(echoed, func(tc openai.ToolCall) bool { return bridge.IsCallID(tc.ID) }) || len(cands) > 1 {
+		return nil
+	}
+	return cands[0]
 }
 
 // adoptCallIDs gives the tool calls of the echoed assistant message at index

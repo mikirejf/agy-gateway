@@ -343,6 +343,20 @@ func (h warnOnly) WithGroup(n string) slog.Handler { return warnOnly{h.Handler.W
 // NewCallID returns an OpenAI-style tool call id.
 func NewCallID() string { return "call_" + randHex(12) }
 
+// IsCallID reports whether id has the shape NewCallID produces.
+func IsCallID(id string) bool {
+	digits, ok := strings.CutPrefix(id, "call_")
+	if !ok || len(digits) != 24 {
+		return false
+	}
+	for _, c := range digits {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 func randHex(n int) string {
 	b := make([]byte, n)
 	if _, err := rand.Read(b); err != nil {
