@@ -110,6 +110,7 @@ type Session struct {
 	history     []string // message fingerprints the runtime has seen
 	lastCalls   []string // ids of the tool calls in the last response, in order
 	lastResults []string // client's ids of the tool results in the last request
+	interrupted bool     // the client left mid-reply; see acquire. Lasts until a turn ends.
 	model       acp.Model
 
 	mu sync.Mutex

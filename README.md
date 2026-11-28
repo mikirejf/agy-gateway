@@ -166,8 +166,13 @@ Edge cases:
   the new message starts a fresh turn; the results go in that prompt too. The
   exception is Droid's own system messages (for example "Background task
   completed"), which join the last result so the turn goes on.
-- **Client disconnect.** If the client disconnects mid-turn, the gateway sends
-  `session/cancel` and frees the session.
+- **Client disconnect.** If the client disconnects mid-reply (Droid does when
+  the user presses Esc while text streams), the gateway sends `session/cancel`,
+  waits for the turn to end and keeps the session, so the next message
+  continues it with full memory instead of a replay. The request that follows
+  drops the partial reply and may add a message such as "Request interrupted by
+  user"; it matches the session, and the prompt carries only the new user
+  input. A request that runs into `AGY_GW_REQUEST_TIMEOUT` still closes its session.
 
 Why a loopback MCP server and not ACP itself: ACP `tool_call` updates only
 report tools the agent runs on its own; a client cannot declare a tool or

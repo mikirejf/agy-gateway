@@ -41,6 +41,8 @@ type env struct {
 	stop  func() // shuts the gateway down and waits until Run returns
 	kill  func() // like stop, but leaves the HTTP server to the cleanup
 
+	active atomic.Int64 // chat requests the gateway is still serving
+
 	closedAtStop []string // session/close calls the runtime had seen when the previous gateway stopped
 	home         string   // AGY_GW_RUNTIME_HOME
 	work         string   // AGY_GW_WORKDIR
@@ -93,7 +95,12 @@ func startEnvIn(t *testing.T, dir string, mutate func(*config.Config), agent *ac
 	}
 	done := make(chan struct{})
 	go func() { defer close(done); _ = a.Run(ctx) }()
-	srv := httptest.NewServer(a.Handler())
+	e := &env{t: t, agent: agent, app: a, home: cfg.RuntimeHome, work: cfg.WorkDir}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		e.active.Add(1)
+		defer e.active.Add(-1)
+		a.Handler().ServeHTTP(w, r)
+	}))
 	kill := sync.OnceFunc(func() {
 		cancel()
 		<-done
@@ -103,7 +110,15 @@ func startEnvIn(t *testing.T, dir string, mutate func(*config.Config), agent *ac
 		kill()
 	})
 	t.Cleanup(stop)
-	return &env{t: t, agent: agent, app: a, url: srv.URL, stop: stop, kill: kill, home: cfg.RuntimeHome, work: cfg.WorkDir}
+	e.url, e.stop, e.kill = srv.URL, stop, kill
+	return e
+}
+
+// idle waits until the gateway has finished every request it was serving,
+// which a client that hung up cannot see.
+func (e *env) idle() {
+	e.t.Helper()
+	eventually(e.t, 5*time.Second, "requests to finish", func() bool { return e.active.Load() == 0 })
 }
 
 // stateFile is where the fake runtime keeps a session's conversation.
@@ -801,7 +816,10 @@ func TestClientDisconnectMidStream(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the runtime turn was not canceled")
 	}
-	eventually(t, 5*time.Second, "session closed", func() bool { return e.app.Sessions.Len() == 0 && len(e.agent.Closed()) >= 2 })
+	e.idle()
+	if e.app.Sessions.Len() != 1 || len(e.agent.Closed()) != 1 {
+		t.Fatalf("the session must stay: live %d, closed %v", e.app.Sessions.Len(), e.agent.Closed())
+	}
 }
 
 func TestRequestTimeout(t *testing.T) {

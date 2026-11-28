@@ -125,7 +125,13 @@ type Partial struct {
 	// keep is set for errors found before anything reached the runtime;
 	// the session stays usable.
 	keep bool
+	// gone is set when the client disconnected: the session is kept and
+	// remembers that its last reply was cut short.
+	gone bool
 }
+
+// turnEndWait bounds the wait for a canceled turn to end.
+const turnEndWait = 30 * time.Second
 
 // Len returns the number of live sessions, the ones MaxSessions limits.
 func (m *Manager) Len() int {
@@ -269,7 +275,7 @@ func (m *Manager) finishPark(s *Session, p *parking, reason string) {
 		if t != nil {
 			select {
 			case <-t.done:
-			case <-time.After(30 * time.Second):
+			case <-time.After(turnEndWait):
 			}
 		}
 		if !p.stale {
@@ -310,7 +316,7 @@ func (m *Manager) close(s *Session, reason string) {
 		if t != nil {
 			select {
 			case <-t.done:
-			case <-time.After(30 * time.Second):
+			case <-time.After(turnEndWait):
 			}
 		}
 		if open {
@@ -373,6 +379,10 @@ func (m *Manager) Handle(ctx context.Context, rq *Request, em Emitter) (*Outcome
 		}
 	}
 	if p != nil {
+		if p.gone {
+			m.interrupt(s, fps, ids)
+			return nil, p
+		}
 		m.release(s, nil, nil, nil)
 		if !p.keep {
 			m.close(s, "request failed: "+p.Err.Message)
@@ -495,8 +505,10 @@ func (m *Manager) acquire(rq *Request, fps, ids []string) (s *Session, start int
 		if msg.Role != "tool" {
 			continue
 		}
+		// An interrupted session's results were consumed by the turn the
+		// client cut short; the request is matched by its history below.
 		owner := m.calls[msg.ToolCallID]
-		if owner == nil || owner.owner != rq.Owner {
+		if owner == nil || owner.owner != rq.Owner || owner.interrupted {
 			continue
 		}
 		if s != nil && s != owner {
@@ -645,7 +657,36 @@ func (m *Manager) release(s *Session, fps, ids []string, out *Outcome) {
 		for _, c := range out.ToolCalls {
 			s.lastCalls = append(s.lastCalls, c.ID)
 		}
+		s.interrupted = false
 	}
+}
+
+// interrupt ends a request whose client went away mid-reply. The session
+// stays: the runtime keeps the whole conversation, so the next request goes
+// on with full memory. The turn is canceled and, once it ends, the session
+// records the request's messages without a reply, and that its last reply was
+// cut short, so the results the turn consumed are not taken for new ones (see
+// acquire). A turn that will not end leaves the session in an
+// unknown state, so it is closed.
+func (m *Manager) interrupt(s *Session, fps, ids []string) {
+	if t := s.currentTurn(); t.active() {
+		m.opt.Runtime.Cancel(context.WithoutCancel(m.ctx), s.id)
+		select {
+		case <-t.done:
+		case <-time.After(turnEndWait):
+			m.release(s, nil, nil, nil)
+			m.close(s, "the client went away and the canceled turn did not end")
+			return
+		}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s.busy = false
+	s.lastUsed = time.Now()
+	s.history = fps
+	s.lastResults = ids
+	s.lastCalls = s.lastCalls[:0]
+	s.interrupted = true
 }
 
 // MCPServerName returns the MCP server name registered for a runtime
@@ -829,6 +870,9 @@ func (m *Manager) consume(ctx context.Context, s *Session, rq *Request, em Emitt
 	sent := false
 	quota := ""
 	fail := func(err *openai.Error) (*Outcome, *Partial) { return nil, &Partial{Err: err, Sent: sent} }
+	left := func() (*Outcome, *Partial) {
+		return nil, &Partial{Err: openai.Internal("the client went away"), Sent: sent, gone: true}
+	}
 	for {
 		ev, ok := s.q.pop()
 		if !ok {
@@ -839,7 +883,7 @@ func (m *Manager) consume(ctx context.Context, s *Session, rq *Request, em Emitt
 				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 					return fail(openai.Timeout("the request exceeded the gateway timeout"))
 				}
-				return fail(openai.Internal("the client went away"))
+				return left()
 			}
 		}
 		var err error
@@ -889,7 +933,9 @@ func (m *Manager) consume(ctx context.Context, s *Session, rq *Request, em Emitt
 			return out, nil
 		}
 		if err != nil {
-			return fail(openai.Internal("writing the response failed"))
+			// A write fails only when the client closed the connection, and the
+			// context may not have ended yet.
+			return left()
 		}
 	}
 }

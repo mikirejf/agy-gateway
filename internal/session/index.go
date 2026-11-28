@@ -39,6 +39,7 @@ type indexEntry struct {
 	History     []string  `json:"history"`
 	LastCalls   []string  `json:"lastCalls"`
 	LastResults []string  `json:"lastResults"`
+	Interrupted bool      `json:"interrupted,omitempty"`
 	LastUsed    time.Time `json:"lastUsed"`
 }
 
@@ -51,7 +52,7 @@ func (m *Manager) writeIndex(sessions []*Session) error {
 		idx.Sessions = append(idx.Sessions, indexEntry{
 			ID: s.id, Owner: s.owner, ToolsKey: s.toolsKey, WorkDir: s.workDir, MCPName: s.mcpName,
 			History: slices.Clone(s.history), LastCalls: slices.Clone(s.lastCalls), LastResults: slices.Clone(s.lastResults),
-			LastUsed: s.lastUsed,
+			Interrupted: s.interrupted, LastUsed: s.lastUsed,
 		})
 	}
 	m.mu.Unlock()
@@ -145,7 +146,7 @@ func (m *Manager) restore() {
 		s := &Session{
 			m: m, id: e.ID, owner: e.Owner, toolsKey: e.ToolsKey, workDir: e.WorkDir, mcpName: e.MCPName, q: newQueue(),
 			needsResume: true, parked: true, lastUsed: e.LastUsed,
-			history: e.History, lastCalls: e.LastCalls, lastResults: e.LastResults,
+			history: e.History, lastCalls: e.LastCalls, lastResults: e.LastResults, interrupted: e.Interrupted,
 			emitted: map[string]*bridge.Call{}, answered: map[string]bool{}, expired: map[string]*bridge.Call{},
 		}
 		m.sessions[s.id] = s
