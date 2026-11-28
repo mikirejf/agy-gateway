@@ -93,12 +93,13 @@ conversation, so the gateway renders the earlier messages as plain text
 (`[user]: …`, `[assistant called tool …]`, `[result of tool …]: …`) and sends
 them, inside `<conversation>…</conversation>`, ahead of the new input in the
 first prompt. It keeps the newest messages within `AGY_GW_REPLAY_BUDGET`
-bytes and replaces older ones with `[N earlier messages omitted]`. The runtime
+bytes and replaces older ones with `[N earlier messages omitted]`. A message
+longer than a quarter of the budget loses its middle (`[N bytes omitted]`)
+first, so one large message does not push out every older one. The runtime
 reads only about 191,500 bytes of one message, so the text of a prompt, replay
 included, never exceeds 188,000 bytes: the replay gets what the new input
 leaves, and an input that is over the limit by itself loses the middle of its
-largest text block. This is not
-an exact reproduction: images become `[image]` placeholders, and past tool
+largest text block. This is not an exact reproduction: images become `[image]` placeholders, and past tool
 calls become text. New tool calls after the replay still go through the
 native MCP bridge.
 

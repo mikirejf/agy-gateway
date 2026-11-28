@@ -2005,7 +2005,7 @@ func TestReplayLeavesRoomForNewInput(t *testing.T) {
 	if i := strings.Index(p, "QUESTION-AT-THE-END"); i < 0 || i > runtimeKeeps {
 		t.Fatalf("the user's question starts at byte %d of a %d-byte prompt; the runtime keeps only the first %d bytes", i, len(p), runtimeKeeps)
 	}
-	if !strings.Contains(p, input) || !strings.Contains(p, "<conversation>") || !strings.Contains(p, "earlier messages omitted]") {
+	if !strings.Contains(p, input) || !strings.Contains(p, "<conversation>") || !strings.Contains(p, "earlier messages omitted]") || !strings.Contains(p, "New input follows.\n\n"+strings.Repeat("x", 100)) {
 		t.Fatalf("the whole input and a trimmed replay were expected: %d bytes", len(p))
 	}
 	if n := textSize(blocks); n > promptCap {

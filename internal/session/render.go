@@ -117,14 +117,21 @@ func callNames(msgs []openai.Message) map[string]string {
 }
 
 // transcript renders earlier messages as plain text for a fresh runtime
-// session. It keeps the newest messages within budget bytes. This replays
-// history only; new tool calls still go through the native MCP bridge.
+// session. It keeps the newest messages within budget bytes. A message
+// longer than a quarter of the budget loses its middle first, so one large
+// message cannot push every older one out. This replays history only; new
+// tool calls still go through the native MCP bridge.
 func transcript(msgs []openai.Message, budget int) string {
 	names := callNames(msgs)
 	var lines []string
 	for _, m := range msgs {
 		if line := renderLine(m, names); line != "" {
 			lines = append(lines, line)
+		}
+	}
+	if limit := budget / 4; limit > 0 {
+		for i, line := range lines {
+			lines[i] = cutMiddle(line, limit, func(n int) string { return fmt.Sprintf("[%d bytes omitted]", n) })
 		}
 	}
 	size := 0
@@ -212,7 +219,7 @@ const maxPromptBytes = 188_000
 // The text around a replayed transcript.
 const (
 	replayHead = "The conversation so far, replayed by the gateway because the previous runtime session is gone:\n<conversation>\n"
-	replayTail = "\n</conversation>\nContinue the conversation from here. New input follows."
+	replayTail = "\n</conversation>\nContinue the conversation from here. New input follows.\n\n"
 )
 
 func textBytes(blocks []sdk.ContentBlock) int {

@@ -1,6 +1,7 @@
 package session
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -72,9 +73,55 @@ func TestTranscriptBudget(t *testing.T) {
 			t.Fatalf("transcript lacks %q:\n%s", want, full)
 		}
 	}
-	short := transcript(msgs, 150)
-	if !strings.HasPrefix(short, "[1 earlier messages omitted]") || !strings.HasSuffix(short, "[user]: newest") || strings.Contains(short, "old") {
+
+	var many []openai.Message
+	for i := range 20 {
+		many = append(many, msg("user", fmt.Sprintf("message %02d", i)))
+	}
+	short := transcript(many, 100)
+	if !strings.HasPrefix(short, "[15 earlier messages omitted]\n[user]: message 15\n") || !strings.HasSuffix(short, "[user]: message 19") || len(short) > 100+len("[15 earlier messages omitted]\n") {
 		t.Fatalf("budgeted transcript:\n%s", short)
+	}
+}
+
+// One message larger than the budget must not take every older message
+// with it.
+func TestTranscriptKeepsSmallOlderMessages(t *testing.T) {
+	const budget = 160 * 1024
+	msgs := []openai.Message{
+		msg("user", "The code word is HERON-3317."),
+		msg("assistant", "OK"),
+		msg("user", "A build log:\n"+strings.Repeat("the quick brown fox\n", 9000)),
+		msg("assistant", "OK"),
+	}
+	got := transcript(msgs, budget)
+	if !strings.Contains(got, "HERON-3317") || strings.Contains(got, "earlier messages omitted") {
+		t.Fatalf("a 28-byte first message was dropped although the kept text is only %d bytes of a %d-byte budget: %q", len(got), budget, got[:60])
+	}
+	if len(got) > budget {
+		t.Fatalf("transcript is %d bytes, over the budget", len(got))
+	}
+}
+
+func TestTranscriptShortensLongMiddleLine(t *testing.T) {
+	const budget = 1000
+	long := "HEAD-" + strings.Repeat("é", 2000) + "-TAIL"
+	msgs := []openai.Message{msg("user", "first"), msg("user", long), msg("assistant", "last")}
+	got := transcript(msgs, budget)
+	var middle string
+	for line := range strings.SplitSeq(got, "\n") {
+		if strings.Contains(line, "HEAD-") {
+			middle = line
+		}
+	}
+	if middle == "" || len(middle) > budget/4 || !strings.HasPrefix(middle, "[user]: HEAD-") || !strings.HasSuffix(middle, "-TAIL") || !strings.Contains(middle, "bytes omitted]") {
+		t.Fatalf("the long line must be shortened, not dropped: %q", got)
+	}
+	if !strings.Contains(got, "[user]: first") || !utf8.ValidString(got) {
+		t.Fatalf("older message lost or a cut split a character: %q", got)
+	}
+	if got := transcript(msgs, 0); got != "[3 earlier messages omitted]" {
+		t.Fatalf("a zero budget keeps nothing: %q", got)
 	}
 }
 
