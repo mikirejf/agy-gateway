@@ -369,6 +369,9 @@ func (a *Agent) Prompt(ctx context.Context, p sdk.PromptRequest) (sdk.PromptResp
 	if err != nil {
 		return sdk.PromptResponse{}, err
 	}
+	if err := t.modelCall(); err != nil { // the call that wrote the final answer
+		return sdk.PromptResponse{}, err
+	}
 	return sdk.PromptResponse{StopReason: stop, Usage: t.usage()}, nil
 }
 
@@ -383,6 +386,8 @@ type Turn struct {
 	n      atomic.Int64
 	output atomic.Int64
 	noUse  atomic.Bool
+	noCtx  atomic.Bool
+	models atomic.Int64 // model calls made so far
 }
 
 // Text joins the prompt's text blocks.
@@ -399,14 +404,33 @@ func (t *Turn) Text() string {
 // NoUsage makes the turn report no token usage.
 func (t *Turn) NoUsage() { t.noUse.Store(true) }
 
+// NoContextUpdates makes the turn send no usage_update, only the usage that
+// ends the prompt.
+func (t *Turn) NoContextUpdates() { t.noCtx.Store(true) }
+
+// modelCall accounts for one model call and, like the runtime, reports the
+// size of the context after it with a usage_update. The first call's context
+// is 100 tokens and each further call adds 10.
+func (t *Turn) modelCall() error {
+	i := int(t.models.Add(1)) - 1
+	if t.noUse.Load() || t.noCtx.Load() {
+		return nil
+	}
+	return t.update(sdk.SessionUpdate{UsageUpdate: &sdk.SessionUsageUpdate{SessionUpdate: "usage_update", Used: 100 + 10*i, Size: 1_000_000}})
+}
+
+// usage is what the runtime reports when a prompt ends, in the contract
+// measured on agy 1.5.18: counts are summed over all model calls, output
+// includes the thought tokens, and the total adds the cached reads. Each
+// call reads 100 input tokens, 5 cached and 3 thought tokens.
 func (t *Turn) usage() *sdk.Usage {
 	if t.noUse.Load() {
 		return nil
 	}
-	thought := 3
-	cached := 5
-	out := int(t.output.Load())
-	return &sdk.Usage{InputTokens: 100, OutputTokens: out, ThoughtTokens: &thought, CachedReadTokens: &cached, TotalTokens: 100 + out + thought}
+	n := max(1, int(t.models.Load()))
+	thought, cached := 3*n, 5*n
+	out := int(t.output.Load()) + thought
+	return &sdk.Usage{InputTokens: 100 * n, OutputTokens: out, ThoughtTokens: &thought, CachedReadTokens: &cached, TotalTokens: 100*n + cached + out}
 }
 
 func (t *Turn) update(u sdk.SessionUpdate) error {
@@ -436,6 +460,9 @@ func (t *Turn) Call(name string, args map[string]any) (ToolResult, error) {
 	srv := t.gatewayServer()
 	if srv == nil {
 		return ToolResult{}, errors.New("acptest: the session has no gateway MCP server")
+	}
+	if err := t.modelCall(); err != nil {
+		return ToolResult{}, err
 	}
 	meta := map[string]any{"is_mcp_tool_call": true, "mcp": map[string]any{"server": srv.Name, "tool": name}}
 	if err := t.update(sdk.StartToolCall(id, srv.Name+"_"+name, sdk.WithStartRawInput(args))); err != nil {

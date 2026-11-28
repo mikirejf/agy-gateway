@@ -368,7 +368,7 @@ them all with their defaults.
 | `tool_choice` | `auto` and `none` only. |
 | `parallel_tool_calls` | `false` answers with one call per response; the next call follows in the next round. |
 | `stream_options.include_usage` | Supported. The usage chunk is the last chunk and has empty `choices`. |
-| `usage` | Real runtime counts, including cached and reasoning tokens. If the runtime reports none, the field is omitted rather than invented. |
+| `usage` | Real runtime counts: `prompt_tokens` is the current context size, `completion_tokens` the turn's output, and `reasoning_tokens` is included in it. Every response has it, tool-call responses too. If the runtime reports none, the field is omitted rather than invented. |
 | `reasoning_effort` | `low`/`medium`/`high`/`xhigh` selects the matching thinking variant of a model id without one; a model without that level runs at its default. |
 | `finish_reason` | `stop`, `tool_calls`, `length`, and `content_filter`. |
 | `response_format` | `text`, and `json_object` as best effort; see below. |
@@ -558,10 +558,13 @@ gateway falls back to the official harness and `/readyz` reports
 
 - **Parallel calls.** The runtime runs "parallel" tool calls one at a time, so
   they usually reach the client as consecutive rounds, each with one call.
-- **Usage timing.** The runtime reports usage only at the end of a turn. A
-  response that stops at `tool_calls` therefore carries no usage; that turn's
-  usage arrives with its final response. Its prompt tokens include the
-  runtime's built-in system prompt, roughly 13–45k tokens.
+- **Usage timing.** `prompt_tokens` is the size of the context after the
+  latest model call (the runtime's `usage_update`), including its built-in
+  system prompt, roughly 13–45k tokens. The runtime reports a turn's output
+  only when the turn ends, so a response that stops at `tool_calls` has
+  `completion_tokens: 0`; the final response carries the whole turn's output.
+  `cached_tokens` is left out: the runtime sums cached reads over every model
+  call of a turn, which describes no single prompt.
 - **Sampling.** Sampling parameters and forced tool choice cannot be passed to
   the runtime.
 - **Edited history.** History that the client edited or truncated cannot be

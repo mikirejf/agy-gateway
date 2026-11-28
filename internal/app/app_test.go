@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -460,8 +461,9 @@ func TestToolLoop(t *testing.T) {
 	if callArgs(t, call)["city"] != "Paris" {
 		t.Fatalf("arguments: %v", call)
 	}
-	if first["usage"] != nil {
-		t.Fatalf("usage reported before the turn ended: %v", first["usage"])
+	// The turn goes on, so only the context is known: its output is not.
+	if u := as[map[string]any](t, first["usage"]); u["prompt_tokens"] != float64(100) || u["completion_tokens"] != float64(0) || u["total_tokens"] != float64(100) {
+		t.Fatalf("usage on the tool-call response: %v", first["usage"])
 	}
 
 	msgs = append(msgs, message(t, first), toolResult(id, `{"temp_c":17}`))
@@ -472,9 +474,12 @@ func TestToolLoop(t *testing.T) {
 	if got := message(t, final)["content"]; got != `Weather: Paris={"temp_c":17}(error=false)` || finish(t, final) != "stop" {
 		t.Fatalf("final: %v", final)
 	}
+	// Two model calls: the context after the second is 110 tokens; the turn's
+	// output is 2 words plus 3 thought tokens per call.
 	usage := as[map[string]any](t, final["usage"])
-	if as[float64](t, usage["prompt_tokens"]) != 100 || as[float64](t, as[map[string]any](t, usage["completion_tokens_details"])["reasoning_tokens"]) != 3 {
-		t.Fatalf("usage: %v", usage)
+	want := map[string]any{"prompt_tokens": 110.0, "completion_tokens": 8.0, "total_tokens": 118.0, "completion_tokens_details": map[string]any{"reasoning_tokens": 6.0}}
+	if !reflect.DeepEqual(usage, want) {
+		t.Fatalf("usage: %v, want %v", usage, want)
 	}
 
 	ids := e.agent.Sessions()
@@ -540,7 +545,7 @@ func TestStreamingToolLoop(t *testing.T) {
 		t.Fatalf("stream: %+v", s)
 	}
 	_, calls, fin, usage := s.assemble(t)
-	if fin != "tool_calls" || len(calls) != 1 || usage != nil {
+	if fin != "tool_calls" || len(calls) != 1 || usage["prompt_tokens"] != float64(100) || usage["completion_tokens"] != float64(0) || usage["total_tokens"] != float64(100) {
 		t.Fatalf("finish %q calls %v usage %v", fin, calls, usage)
 	}
 	var args map[string]any
@@ -852,6 +857,32 @@ func TestRuntimeErrors(t *testing.T) {
 		t.Fatalf("an error after output must end the stream with an error event and no [DONE]: %+v", s)
 	}
 	eventually(t, 5*time.Second, "failed sessions closed", func() bool { return e.app.Sessions.Len() == 0 })
+}
+
+// TestUsageWithoutContextUpdates: without a usage_update the prompt tokens
+// are the input and cached reads of the turn, the best the runtime gave.
+func TestUsageWithoutContextUpdates(t *testing.T) {
+	e := newEnv(t, nil)
+	e.agent.OnPrompt(func(t *acptest.Turn) (sdk.StopReason, error) {
+		t.NoContextUpdates()
+		return sdk.StopReasonEndTurn, t.Say("one two three")
+	})
+	_, resp := e.chat(map[string]any{"model": "mock-1", "messages": []any{user("x")}})
+	want := map[string]any{"prompt_tokens": 105.0, "completion_tokens": 6.0, "total_tokens": 111.0, "completion_tokens_details": map[string]any{"reasoning_tokens": 3.0}}
+	if got := as[map[string]any](t, resp["usage"]); !reflect.DeepEqual(got, want) {
+		t.Fatalf("usage: %v, want %v", got, want)
+	}
+
+	// A tool-call response has no usage until a usage_update arrives.
+	e.agent.OnPrompt(func(t *acptest.Turn) (sdk.StopReason, error) {
+		t.NoContextUpdates()
+		_, err := t.Call("get_weather", map[string]any{"city": "Paris"})
+		return sdk.StopReasonEndTurn, err
+	})
+	_, resp = e.chat(map[string]any{"model": "mock-1", "tools": []any{weatherTool}, "messages": []any{user("y")}})
+	if finish(t, resp) != "tool_calls" || resp["usage"] != nil {
+		t.Fatalf("usage invented for a tool-call response: %v", resp)
+	}
 }
 
 func TestUsageNeverInvented(t *testing.T) {

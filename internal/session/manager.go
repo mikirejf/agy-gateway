@@ -101,8 +101,11 @@ type Outcome struct {
 	Reasoning    string
 	ToolCalls    []*bridge.Call
 	FinishReason string
-	// Usage is set only on the response that ends a runtime turn. It covers
-	// the whole turn, including model calls made between tool results.
+	// Usage is nil only when the runtime reported nothing. The prompt tokens
+	// are the context size after the latest model call. The completion
+	// tokens are the whole turn's output, including model calls made between
+	// tool results, and are known only when the turn ends: a response that
+	// hands out a tool call reports 0.
 	Usage *openai.Usage
 }
 
@@ -692,6 +695,7 @@ func (m *Manager) consume(ctx context.Context, s *Session, rq *Request, em Emitt
 				continue
 			case <-batch:
 				out.FinishReason = "tool_calls"
+				out.Usage = s.callUsage()
 				return out, nil
 			case <-ctx.Done():
 				if errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -725,6 +729,7 @@ func (m *Manager) consume(ctx context.Context, s *Session, rq *Request, em Emitt
 			err = em.ToolCall(len(out.ToolCalls)-1, ev.call)
 			if err == nil && rq.SingleToolCall {
 				out.FinishReason = "tool_calls"
+				out.Usage = s.callUsage()
 				return out, nil
 			}
 			if batch == nil {
@@ -750,7 +755,7 @@ func (m *Manager) consume(ctx context.Context, s *Session, rq *Request, em Emitt
 				// results will start a new turn as late results.
 				out.FinishReason = "tool_calls"
 			}
-			out.Usage = usage(ev.usage)
+			out.Usage = s.turnUsage(ev.usage)
 			return out, nil
 		}
 		if err != nil {
@@ -764,6 +769,7 @@ func (s *Session) startTurn(ctx context.Context, blocks []sdk.ContentBlock) {
 	s.q.reset()
 	s.mu.Lock()
 	s.cur = t
+	s.context = nil
 	s.mu.Unlock()
 	conn, err := s.m.opt.Runtime.Conn()
 	go func() {
@@ -981,27 +987,42 @@ func finishReason(stop sdk.StopReason) string {
 	}
 }
 
-// usage converts runtime token counts. It returns nil when the runtime
-// reported none; counts are never estimated.
-func usage(u *sdk.Usage) *openai.Usage {
+// callUsage is the usage of a response that hands out a tool call while the
+// turn goes on. The runtime reports a turn's output only when the turn ends,
+// so the completion is 0. It returns nil before the first usage_update.
+func (s *Session) callUsage() *openai.Usage {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.context == nil {
+		return nil
+	}
+	return &openai.Usage{PromptTokens: *s.context, TotalTokens: *s.context}
+}
+
+// turnUsage is the usage of the response that ends a turn. The runtime's
+// prompt-end counts are sums over every model call of the turn, so they
+// describe the cost but not the context: the prompt tokens come from the
+// latest usage_update, and only without one from the summed input. Output
+// already includes the thought tokens. Counts are never estimated: it
+// returns nil when the runtime reported none.
+func (s *Session) turnUsage(u *sdk.Usage) *openai.Usage {
 	if u == nil {
 		return nil
 	}
-	thought := 0
-	if u.ThoughtTokens != nil {
-		thought = *u.ThoughtTokens
-	}
-	cached := 0
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	prompt := u.InputTokens
 	if u.CachedReadTokens != nil {
-		cached = *u.CachedReadTokens
+		prompt += *u.CachedReadTokens
 	}
-	return &openai.Usage{
-		PromptTokens:            u.InputTokens,
-		CompletionTokens:        u.OutputTokens + thought,
-		TotalTokens:             u.TotalTokens,
-		PromptTokensDetails:     &openai.PromptTokensDetails{CachedTokens: cached},
-		CompletionTokensDetails: &openai.CompletionTokensDetails{ReasoningTokens: thought},
+	if s.context != nil {
+		prompt = *s.context
 	}
+	res := &openai.Usage{PromptTokens: prompt, CompletionTokens: u.OutputTokens, TotalTokens: prompt + u.OutputTokens}
+	if u.ThoughtTokens != nil {
+		res.CompletionTokensDetails = &openai.CompletionTokensDetails{ReasoningTokens: *u.ThoughtTokens}
+	}
+	return res
 }
 
 func upstreamError(err error) *openai.Error {

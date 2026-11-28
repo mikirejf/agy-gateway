@@ -66,6 +66,13 @@ session `list`/`resume`/`additionalDirectories`, `auth.logout`,
 - `usage` from `session/prompt`: `inputTokens, outputTokens, thoughtTokens,
   cachedReadTokens, cachedWriteTokens, totalTokens`. A trivial turn costs
   about 45k input tokens because of the runtime's built-in system prompt.
+  Measured on agy 1.5.18: `totalTokens = inputTokens + cachedReadTokens +
+  outputTokens`, `outputTokens` already includes `thoughtTokens`, and every
+  number is summed over all model calls of the turn.
+- The runtime also sends a `usage_update` session update with `used` (tokens
+  in the context after the latest model call) and `size`, after each model
+  call and before that call's tool call is emitted. The gateway reports
+  `used` as `prompt_tokens`.
 
 ## Distribution and startup
 

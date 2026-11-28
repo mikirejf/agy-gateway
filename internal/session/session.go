@@ -107,6 +107,7 @@ type Session struct {
 	mu sync.Mutex
 	// Fields below are guarded by mu.
 	cur      *turn
+	context  *int                    // tokens in context after the latest model call of the turn; nil until reported
 	emitted  map[string]*bridge.Call // calls returned to the client, awaiting results
 	answered map[string]bool         // call ids whose results were consumed
 	expired  map[string]*bridge.Call // calls that settled without a client result
@@ -148,6 +149,13 @@ func (s *Session) onUpdate(n sdk.SessionNotification) {
 		if t := u.AgentThoughtChunk.Content.Text; t != nil && t.Text != "" {
 			s.q.push(event{kind: evThought, text: t.Text})
 		}
+	case u.UsageUpdate != nil:
+		// The runtime sends one after each model call, before it emits that
+		// call's tool call.
+		used := u.UsageUpdate.Used
+		s.mu.Lock()
+		s.context = &used
+		s.mu.Unlock()
 	case u.ToolCall != nil:
 		// Calls into the bridge surface through MCP; the ACP notification is
 		// only bookkeeping and is hidden from the client.

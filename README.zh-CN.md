@@ -236,7 +236,7 @@ docker build -t agy-gateway .
 | `tool_choice` | 只支持 `auto` 和 `none`。 |
 | `parallel_tool_calls` | 设为 `false` 时每个响应只返回一个调用，下一个在下一轮返回。 |
 | `stream_options.include_usage` | 支持。用量 chunk 是最后一个 chunk，`choices` 为空。 |
-| `usage` | runtime 报告的真实数值，包括缓存和推理 token。runtime 没有报告时省略该字段，不会编造。 |
+| `usage` | runtime 报告的真实数值：`prompt_tokens` 是当前上下文大小，`completion_tokens` 是这一轮的输出，其中已包含 `reasoning_tokens`。每个响应都带用量，工具调用响应也一样。runtime 没有报告时省略该字段，不会编造。 |
 | `reasoning_effort` | `low`/`medium`/`high`/`xhigh` 为不带档位的模型 id 选择对应的思考档位；模型没有该档位时用默认档位。 |
 | `finish_reason` | `stop`、`tool_calls`、`length` 和 `content_filter`。 |
 | `response_format` | `text`，以及尽力而为的 `json_object`，见下文。 |
@@ -363,7 +363,7 @@ AGY_GW_HARNESS_PATCH_CMD="python3 /opt/agy-patch/agy-limit-patch.py --dsh /opt/a
 ## 限制
 
 - **并行调用。** runtime 会把"并行"的工具调用逐个执行，所以它们通常以连续多轮、每轮一个调用的形式到达客户端。
-- **用量时机。** runtime 只在一轮结束时报告用量。停在 `tool_calls` 的响应不带用量，这一轮的用量随最终响应返回。其中的 prompt token 包含 runtime 自带的系统提示词，大约 13–45k token。
+- **用量时机。** `prompt_tokens` 是最近一次模型调用之后的上下文大小（runtime 的 `usage_update`），其中包含 runtime 自带的系统提示词，大约 13–45k token。runtime 只在一轮结束时报告这一轮的输出，所以停在 `tool_calls` 的响应的 `completion_tokens` 为 0，最终响应带的是整轮的输出。不返回 `cached_tokens`：runtime 把一轮中每次模型调用的缓存读取加在一起，这个数不对应任何一条 prompt。
 - **采样参数。** 采样参数和强制工具选择无法传给 runtime。
 - **修改过的历史。** 客户端修改或截断过的历史无法应用到已有会话，会新建会话并重放历史，这不是原样还原。
 - **崩溃恢复。** runtime 崩溃后，空闲会话通过 ACP `session/resume` 恢复。进行中的那一轮会丢失，客户端收到错误，重试时会重放历史。
