@@ -87,8 +87,8 @@ type Request struct {
 type Emitter interface {
 	Text(s string) error
 	Reasoning(s string) error
-	// ToolCall emits the index-th tool call of this response.
-	ToolCall(index int, c *bridge.Call) error
+	// ToolCall emits the response's tool call.
+	ToolCall(c *bridge.Call) error
 }
 
 // Outcome is the end of one response.
@@ -717,7 +717,7 @@ func (m *Manager) consume(ctx context.Context, s *Session, rq *Request, em Emitt
 			m.mu.Unlock()
 			out.ToolCalls = append(out.ToolCalls, ev.call)
 			sent = true
-			if err = em.ToolCall(0, ev.call); err == nil {
+			if err = em.ToolCall(ev.call); err == nil {
 				// Answer at once: the runtime issues MCP calls one at a time, so
 				// waiting for more calls only delays this one.
 				out.FinishReason = "tool_calls"
@@ -795,12 +795,14 @@ func (s *Session) resolve(input []openai.Message) ([]openai.Message, *openai.Err
 		}
 		rest = append(rest, msg)
 	}
-	var images [][]bridge.Image // by result
+	var images []bridge.Image
 	if n := len(results); n > 0 && n == lastResult+1 {
 		found, after := toolImages(rest)
 		note, isNote := noticeText(after)
 		if len(after) == 0 || isNote {
-			images = s.matchImages(results, found)
+			for _, imgs := range found {
+				images = append(images, imgs...)
+			}
 			rest = nil
 		}
 		if isNote {
@@ -811,43 +813,14 @@ func (s *Session) resolve(input []openai.Message) ([]openai.Message, *openai.Err
 	if len(rest) > 0 {
 		return rest, nil
 	}
-	for i, msg := range results {
+	// A response carries one call, so there is one result.
+	for _, msg := range results {
 		c := s.emitted[msg.ToolCallID]
 		delete(s.emitted, c.ID)
 		s.answered[c.ID] = true
-		c.Resolve(bridge.Result{Content: msg.Content.Text(), Images: images[i]})
-	}
-	// OpenAI clients answer every call of a response; any call left without
-	// a result is reported to the model as an error so the turn can go on.
-	for id, c := range s.emitted {
-		delete(s.emitted, id)
-		s.answered[id] = true
-		c.Resolve(bridge.Result{Content: "The client returned no result for this tool call.", IsError: true})
+		c.Resolve(bridge.Result{Content: msg.Content.Text(), Images: images})
 	}
 	return nil, nil
-}
-
-// matchImages pairs Droid's image messages with the results they came from.
-// Droid sends one message per result that had images, in result order, and
-// nothing in a message or a result names the other. With as many messages as
-// results they pair up; otherwise every image goes to the last result, which
-// says so.
-func (s *Session) matchImages(results []openai.Message, found [][]bridge.Image) [][]bridge.Image {
-	out := make([][]bridge.Image, len(results))
-	if len(found) == len(results) {
-		copy(out, found)
-		return out
-	}
-	for _, imgs := range found {
-		out[len(out)-1] = append(out[len(out)-1], imgs...)
-	}
-	if len(found) > 0 && len(results) > 1 {
-		last := &results[len(results)-1]
-		last.Content = openai.TextContent(last.Content.Text() + "\n\n[the client did not say which of the parallel tool calls returned the attached images]")
-		s.m.log.Info("tool result images could not be matched to their results; attaching them to the last result",
-			logSession(s.id), slog.Int("results", len(results)), slog.Int("image_messages", len(found)))
-	}
-	return out
 }
 
 // toolImageMarker opens the user message Droid's Chat Completions serializer

@@ -128,8 +128,8 @@ func (st *stream) Reasoning(s string) error {
 
 // ToolCall streams the call header, then its arguments in fragments, as
 // OpenAI does.
-func (st *stream) ToolCall(index int, c *bridge.Call) error {
-	i := index
+func (st *stream) ToolCall(c *bridge.Call) error {
+	i := 0
 	head := openai.ToolCall{Index: &i, ID: c.ID, Type: "function", Function: openai.FunctionCall{Name: c.Name}}
 	if err := st.send(openai.Delta{ToolCalls: []openai.ToolCall{head}}, nil, nil); err != nil {
 		return err
@@ -175,6 +175,6 @@ func (st *stream) fail(e *openai.Error) {
 // collector gathers a non-streaming response; the Outcome carries it all.
 type collector struct{}
 
-func (*collector) Text(string) error                { return nil }
-func (*collector) Reasoning(string) error           { return nil }
-func (*collector) ToolCall(int, *bridge.Call) error { return nil }
+func (*collector) Text(string) error           { return nil }
+func (*collector) Reasoning(string) error      { return nil }
+func (*collector) ToolCall(*bridge.Call) error { return nil }

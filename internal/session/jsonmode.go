@@ -43,13 +43,13 @@ func (j *jsonEmitter) Reasoning(s string) error {
 	return j.next.Reasoning(s)
 }
 
-func (j *jsonEmitter) ToolCall(index int, c *bridge.Call) error {
+func (j *jsonEmitter) ToolCall(c *bridge.Call) error {
 	if err := j.release(j.buf.String()); err != nil {
 		return err
 	}
 	j.open = true
 	j.sent = true
-	return j.next.ToolCall(index, c)
+	return j.next.ToolCall(c)
 }
 
 // release sends held text and empties the buffer.
