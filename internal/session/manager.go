@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	sdk "github.com/coder/acp-go-sdk"
@@ -48,6 +49,8 @@ type Manager struct {
 	sessions map[string]*Session // by ACP session id
 	calls    map[string]*Session // by issued tool call id
 	limited  time.Time           // requests get a 429 until then
+
+	mcpSeq atomic.Uint64 // numbers the MCP server names; create runs without mu
 
 	quotaMu sync.Mutex
 	quota   *Quota // last report, guarded by quotaMu
@@ -506,9 +509,11 @@ func (m *Manager) create(ctx context.Context, rq *Request) (*Session, *openai.Er
 	}
 	if len(rq.Tools) > 0 {
 		s.tenant = m.opt.Bridge.Register(rq.Tools, s)
-		// The runtime shares MCP servers across its sessions, so each
-		// session's server gets its own name and approvals can tell them apart.
-		s.mcpName = m.opt.MCPServerName + "-" + s.tenant.ID[:8]
+		// The runtime shares MCP servers by name across its sessions, so each
+		// session's server needs a name no other session has; a collision
+		// would route one tenant's tool calls to another. A counter cannot
+		// collide within this process.
+		s.mcpName = fmt.Sprintf("%s-%d", m.opt.MCPServerName, m.mcpSeq.Add(1))
 	}
 	req := sdk.NewSessionRequest{Cwd: dir, McpServers: m.mcpServers(s)}
 	if sys := systemText(rq.Messages); sys != "" {
