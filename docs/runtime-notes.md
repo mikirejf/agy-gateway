@@ -40,6 +40,13 @@ session `list`/`resume`/`additionalDirectories`, `auth.logout`,
 - In the default mode, the first call raises `session/request_permission`
   with options `allow_always|allow|deny`. The gateway should allow only
   `is_mcp_tool_call` on its own server name and reject everything else.
+- The `agy acp` CLI (1.5.x) differs: it sends no `_meta` on tool calls and
+  does not advertise `mcpCapabilities.http`, though it accepts HTTP MCP
+  servers. An MCP call is a `tool_call` of kind `other` titled
+  `Run mcp_<server>_<tool>`; its own shell and file tools use kinds such as
+  `execute` and `read`. One process shares MCP servers by name across its
+  sessions, so the gateway names each session's server `<name>-<n>` and
+  approves a call only when the title names that session's own server.
 - `tools/call` `_meta` carries `antigravity.google/conversation_id` (equal to
   the ACP sessionId) and `progressToken` `<sessionId>:<n>`. It does not
   carry the ACP `toolCallId`, so correlation is by session plus FIFO order of
