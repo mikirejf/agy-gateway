@@ -236,7 +236,7 @@ func (b *Bridge) handle(t *Tenant) mcp.ToolHandler {
 			case <-tick.C:
 				notify("still waiting for the client")
 			case <-timeout.C:
-				if call.Resolve(Result{Content: "The client did not return a result for this tool call in time.", IsError: true}) {
+				if call.Resolve(Result{Content: "The client did not return a result for this tool call in time. The tool may still be running: do not run it again, and end your turn. If it finishes, its result arrives in the next message.", IsError: true}) {
 					t.sink.CallExpired(call, "timeout")
 				}
 			case <-ctx.Done():
